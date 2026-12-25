@@ -7,10 +7,12 @@ pub record LineHit {
 
 pub record SearchOptions {
   patterns: List[bytes],
+  compiled_regex: Option[CompiledRegex@regex],
   ignore_case: bool,
   invert: bool,
   word: bool,
   line_exact: bool,
+  only_matching: bool,
   count_only: bool,
   quiet: bool,
   max_count: Option[i64],
@@ -107,6 +109,109 @@ fn fast_single_loop(data: bytes, limit: i64, pat: bytes, ignore_case: bool, opts
   }
 }
 
+fn push_spans_as_hits(spans: Vec[Span@regex], idx: i64, line_num: i64, hits: Vec[LineHit]) -> Vec[LineHit] {
+  if idx >= spans.len() { hits }
+  else {
+    let sp = spans.at(idx);
+    push_spans_as_hits(spans, idx + 1, line_num, hits.push(LineHit(line_number: line_num, start: sp.start, end: sp.end)))
+  }
+}
+
+fn find_literal_spans_loop(data: bytes, pat: bytes, ignore_case: bool, word: bool,
+  line_start: i64, line_end: i64, from: i64, acc: Vec[Span@regex]) -> Vec[Span@regex] {
+  let plen = pat.len();
+  if plen == 0 or from + plen > line_end { acc }
+  else {
+    let hit = if ignore_case { memmem_icase_to(data, line_end, pat, from) } else { memmem_to(data, line_end, pat, from) };
+    if hit + plen > line_end { acc }
+    else if not word or word_bounded_at(data, line_start, line_end, hit, plen) {
+      find_literal_spans_loop(data, pat, ignore_case, word, line_start, line_end, hit + plen,
+        acc.push(Span@regex(start: hit, end: hit + plen)))
+    } else {
+      find_literal_spans_loop(data, pat, ignore_case, word, line_start, line_end, hit + 1, acc)
+    }
+  }
+}
+
+fn prefilter_next(data: bytes, limit: i64, lit: ExtractedLiteral@regex, from: i64) -> i64 {
+  match lit {
+    LitExact(needle, ic) | LitRequired(needle, ic) =>
+      if ic { memmem_icase_to(data, limit, needle, from) } else { memmem_to(data, limit, needle, from) },
+    LitFirstBytes(starts) => match starts {
+      Cons(b1, Nil()) => memchr_to(data, limit, b1, from),
+      Cons(b1, Cons(b2, Nil())) => {
+        let p = memchr2(data, b1, b2, from);
+        if p < limit { p } else { limit }
+      },
+      Cons(b1, Cons(b2, Cons(b3, _))) => {
+        let p = memchr3(data, b1, b2, b3, from);
+        if p < limit { p } else { limit }
+      },
+      Nil() => from
+    },
+    LitNone() => from
+  }
+}
+
+fn regex_prefilter_loop(data: bytes, limit: i64, re: CompiledRegex@regex, opts: SearchOptions,
+  from: i64, prev_line_pos: i64, prev_line_num: i64, count: i64, hits: Vec[LineHit]) -> SearchResult {
+  if from >= limit or reached_limit(count, opts.max_count) {
+    SearchResult(matched: count > 0, count: count, hits: hits)
+  } else {
+    let pos = prefilter_next(data, limit, re.literal, from);
+    if pos >= limit {
+      SearchResult(matched: count > 0, count: count, hits: hits)
+    } else {
+      let line_start = memrchr(data, '\n', pos) + 1;
+      let nl = memchr_to(data, limit, '\n', pos);
+      let line_end = nl;
+      let next_from = if nl < limit { nl + 1 } else { limit };
+      let line_num = if opts.need_line_numbers {
+        prev_line_num + count_byte(data, '\n', prev_line_pos, line_start)
+      } else { 0 };
+      let next_prev_num = if opts.need_line_numbers { line_num + 1 } else { 0 };
+      if is_match_slice@regex(re, data, line_start, line_end) {
+        if opts.quiet {
+          SearchResult(matched: true, count: 1, hits: hits)
+        } else {
+          let next_hits = if opts.count_only { hits }
+            else if opts.only_matching { push_spans_as_hits(find_all_spans@regex(re, data, line_start, line_end), 0, line_num, hits) }
+            else { hits.push(LineHit(line_number: line_num, start: line_start, end: line_end)) };
+          regex_prefilter_loop(data, limit, re, opts, next_from, next_from, next_prev_num, count + 1, next_hits)
+        }
+      } else {
+        regex_prefilter_loop(data, limit, re, opts, next_from, next_from, next_prev_num, count, hits)
+      }
+    }
+  }
+}
+
+fn regex_line_loop(data: bytes, limit: i64, re: CompiledRegex@regex, opts: SearchOptions,
+  line_start: i64, line_num: i64, count: i64, hits: Vec[LineHit]) -> SearchResult {
+  if line_start >= limit or reached_limit(count, opts.max_count) {
+    SearchResult(matched: count > 0, count: count, hits: hits)
+  } else {
+    let nl = memchr_to(data, limit, '\n', line_start);
+    let line_end = nl;
+    let next_start = if nl < limit { nl + 1 } else { limit };
+    let raw_match = is_match_slice@regex(re, data, line_start, line_end);
+    let selected = if opts.invert { not raw_match } else { raw_match };
+    if not selected {
+      regex_line_loop(data, limit, re, opts, next_start, line_num + 1, count, hits)
+    } else if opts.quiet {
+      SearchResult(matched: true, count: 1, hits: hits)
+    } else {
+      let next_hits = if opts.count_only { hits }
+        else if opts.only_matching and not opts.invert {
+          push_spans_as_hits(find_all_spans@regex(re, data, line_start, line_end), 0, line_num, hits)
+        } else {
+          hits.push(LineHit(line_number: line_num, start: line_start, end: line_end))
+        };
+      regex_line_loop(data, limit, re, opts, next_start, line_num + 1, count + 1, next_hits)
+    }
+  }
+}
+
 fn general_line_loop(data: bytes, limit: i64, pats: List[bytes], opts: SearchOptions,
   line_start: i64, line_num: i64, count: i64, hits: Vec[LineHit]) -> SearchResult {
   if line_start >= limit or reached_limit(count, opts.max_count) {
@@ -123,7 +228,16 @@ fn general_line_loop(data: bytes, limit: i64, pats: List[bytes], opts: SearchOpt
       SearchResult(matched: true, count: 1, hits: hits)
     } else {
       let next_hits = if opts.count_only { hits }
-        else { hits.push(LineHit(line_number: line_num, start: line_start, end: line_end)) };
+        else if opts.only_matching and not opts.invert {
+          match pats {
+            Cons(p, Nil()) => push_spans_as_hits(
+              find_literal_spans_loop(data, p, opts.ignore_case, opts.word, line_start, line_end, line_start, empty_vec()),
+              0, line_num, hits),
+            Nil() | Cons(..) => hits.push(LineHit(line_number: line_num, start: line_start, end: line_end))
+          }
+        } else {
+          hits.push(LineHit(line_number: line_num, start: line_start, end: line_end))
+        };
       general_line_loop(data, limit, pats, opts, next_start, line_num + 1, count + 1, next_hits)
     }
   }
@@ -134,18 +248,39 @@ pub fn search_bytes_range(data: bytes, limit: i64, base_line: i64, opts: SearchO
   if end <= 0 {
     SearchResult(matched: false, count: 0, hits: empty_vec())
   } else {
-    let pats = prepare_patterns(opts.patterns, opts.ignore_case);
-    let use_fast = not opts.invert and not opts.word and not opts.line_exact and match pats {
-      Cons(p, Nil()) => p.len() > 0,
-      Nil() | Cons(_, Cons(..)) => false
-    };
-    if use_fast {
-      match pats {
-        Cons(p, _) => fast_single_loop(data, end, p, opts.ignore_case, opts, 0, 0, base_line, 0, empty_vec()),
-        Nil() => SearchResult(matched: false, count: 0, hits: empty_vec())
+    match opts.compiled_regex {
+      Some(re) =>
+        if not opts.invert {
+          match re.literal {
+            LitExact(needle, ic) =>
+              if not opts.only_matching and needle.len() > 0 {
+                fast_single_loop(data, end, needle, ic, opts, 0, 0, base_line, 0, empty_vec())
+              } else {
+                regex_prefilter_loop(data, end, re, opts, 0, 0, base_line, 0, empty_vec())
+              },
+            LitRequired(..) | LitFirstBytes(_) =>
+              regex_prefilter_loop(data, end, re, opts, 0, 0, base_line, 0, empty_vec()),
+            LitNone() =>
+              regex_line_loop(data, end, re, opts, 0, base_line, 0, empty_vec())
+          }
+        } else {
+          regex_line_loop(data, end, re, opts, 0, base_line, 0, empty_vec())
+        },
+      None() => {
+        let pats = prepare_patterns(opts.patterns, opts.ignore_case);
+        let use_fast = not opts.invert and not opts.word and not opts.line_exact and not opts.only_matching and match pats {
+          Cons(p, Nil()) => p.len() > 0,
+          Nil() | Cons(_, Cons(..)) => false
+        };
+        if use_fast {
+          match pats {
+            Cons(p, _) => fast_single_loop(data, end, p, opts.ignore_case, opts, 0, 0, base_line, 0, empty_vec()),
+            Nil() => SearchResult(matched: false, count: 0, hits: empty_vec())
+          }
+        } else {
+          general_line_loop(data, end, pats, opts, 0, base_line, 0, empty_vec())
+        }
       }
-    } else {
-      general_line_loop(data, end, pats, opts, 0, base_line, 0, empty_vec())
     }
   }
 }
@@ -155,20 +290,20 @@ pub fn search_bytes(data: bytes, opts: SearchOptions) -> SearchResult {
 }
 test search_bytes_fast_path_finds_matching_lines_with_numbers {
   let text: bytes = "alpha\nbeta gamma\n0123456789abcdef0123456789abcdef_gamma_end\ndelta\n";
-  let opts = SearchOptions(patterns: ["gamma"], ignore_case: false, invert: false, word: false,
-    line_exact: false, count_only: false, quiet: false, max_count: None(), need_line_numbers: true);
+  let opts = SearchOptions(patterns: ["gamma"], compiled_regex: None(), ignore_case: false, invert: false, word: false,
+    line_exact: false, only_matching: false, count_only: false, quiet: false, max_count: None(), need_line_numbers: true);
   let res = search_bytes(text, opts);
   res.matched == true and res.count == 2
     and res.hits.to_list() == [LineHit(line_number: 2, start: 6, end: 16), LineHit(line_number: 3, start: 17, end: 59)]
 }
 test search_bytes_handles_invert_word_exact_and_max_count {
   let text: bytes = "foo\nfoobar\nbar foo\nbaz\n";
-  let word_opts = SearchOptions(patterns: ["foo"], ignore_case: false, invert: false, word: true,
-    line_exact: false, count_only: false, quiet: false, max_count: None(), need_line_numbers: true);
-  let exact_opts = SearchOptions(patterns: ["foo"], ignore_case: false, invert: false, word: false,
-    line_exact: true, count_only: false, quiet: false, max_count: None(), need_line_numbers: true);
-  let inv_opts = SearchOptions(patterns: ["foo"], ignore_case: false, invert: true, word: false,
-    line_exact: false, count_only: true, quiet: false, max_count: Some(value: 1), need_line_numbers: false);
+  let word_opts = SearchOptions(patterns: ["foo"], compiled_regex: None(), ignore_case: false, invert: false, word: true,
+    line_exact: false, only_matching: false, count_only: false, quiet: false, max_count: None(), need_line_numbers: true);
+  let exact_opts = SearchOptions(patterns: ["foo"], compiled_regex: None(), ignore_case: false, invert: false, word: false,
+    line_exact: true, only_matching: false, count_only: false, quiet: false, max_count: None(), need_line_numbers: true);
+  let inv_opts = SearchOptions(patterns: ["foo"], compiled_regex: None(), ignore_case: false, invert: true, word: false,
+    line_exact: false, only_matching: false, count_only: true, quiet: false, max_count: Some(value: 1), need_line_numbers: false);
   search_bytes(text, word_opts).count == 2
     and search_bytes(text, exact_opts).count == 1
     and search_bytes(text, inv_opts).count == 1

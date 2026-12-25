@@ -24,6 +24,7 @@ pub record GrepOptions {
   count_only: bool,
   files_with_matches: bool,
   files_without_match: bool,
+  only_matching: bool,
   quiet: bool,
   no_messages: bool,
   recursive: bool,
@@ -54,6 +55,7 @@ pub fn default_options() -> GrepOptions {
     count_only: false,
     files_with_matches: false,
     files_without_match: false,
+    only_matching: false,
     quiet: false,
     no_messages: false,
     recursive: false,
@@ -127,6 +129,7 @@ fn parse_short_cluster(cluster: string, idx: i64, rest: List[string], opts: Grep
     else if ch == 'c' { next.count_only = true; parse_short_cluster(cluster, idx + 1, rest, next, pos) }
     else if ch == 'l' { next.files_with_matches = true; parse_short_cluster(cluster, idx + 1, rest, next, pos) }
     else if ch == 'L' { next.files_without_match = true; parse_short_cluster(cluster, idx + 1, rest, next, pos) }
+    else if ch == 'o' { next.only_matching = true; parse_short_cluster(cluster, idx + 1, rest, next, pos) }
     else if ch == 'q' { next.quiet = true; parse_short_cluster(cluster, idx + 1, rest, next, pos) }
     else if ch == 's' { next.no_messages = true; parse_short_cluster(cluster, idx + 1, rest, next, pos) }
     else if ch == 'r' or ch == 'R' { next.recursive = true; parse_short_cluster(cluster, idx + 1, rest, next, pos) }
@@ -191,6 +194,7 @@ fn parse_loop(args: List[string], opts: GrepOptions, pos: List[string]) -> Parse
       else if head == "--count" { next.count_only = true; parse_loop(tail, next, pos) }
       else if head == "--files-with-matches" { next.files_with_matches = true; parse_loop(tail, next, pos) }
       else if head == "--files-without-match" { next.files_without_match = true; parse_loop(tail, next, pos) }
+      else if head == "--only-matching" { next.only_matching = true; parse_loop(tail, next, pos) }
       else if head == "--quiet" or head == "--silent" { next.quiet = true; parse_loop(tail, next, pos) }
       else if head == "--no-messages" { next.no_messages = true; parse_loop(tail, next, pos) }
       else if head == "--recursive" or head == "--dereference-recursive" { next.recursive = true; parse_loop(tail, next, pos) }
@@ -278,6 +282,7 @@ pub fn help_text() -> string {
     ++ "  -c, --count               print only a count of selected lines per FILE\n"
     ++ "  -l, --files-with-matches  print only names of FILEs with selected lines\n"
     ++ "  -L, --files-without-match print only names of FILEs with no selected lines\n"
+    ++ "  -o, --only-matching       print only the matched non-empty parts of a line\n"
     ++ "  -q, --quiet, --silent     suppress all normal output\n"
     ++ "  -s, --no-messages         suppress error messages\n"
     ++ "  -m, --max-count=NUM       stop after NUM selected lines\n"

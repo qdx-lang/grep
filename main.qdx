@@ -94,34 +94,52 @@ fn run_grep(opts: GrepOptions@cli) -> i64 using (io) {
     },
     Ok(all_pats) => {
       let effective_icase = opts.ignore_case or (opts.smart_case and not any_uppercase(all_pats));
-      let quiet_mode = opts.quiet or opts.files_with_matches or opts.files_without_match;
-      let search_opts = SearchOptions@search(
-        patterns: all_pats.map(|p| p.to_bytes()),
-        ignore_case: effective_icase,
-        invert: opts.invert,
-        word: opts.word,
-        line_exact: opts.line_exact,
-        count_only: opts.count_only,
-        quiet: quiet_mode,
-        max_count: opts.max_count,
-        need_line_numbers: opts.line_number
-      );
-      let input_paths = if opts.paths.len() == 0 {
-        if opts.recursive { ["."] } else { ["-"] }
-      } else { opts.paths };
-      let show_filename = match opts.filename_mode {
-        FileAlways() => true,
-        FileNever() => false,
-        FileAuto() => opts.recursive or input_paths.len() > 1
-      };
-      let items = collect_targets@walk(input_paths, opts.recursive);
-      let buf = raw_alloc(stream_chunk_size@search);
-      let final = process_items(items, 0, buf, opts, search_opts, show_filename,
-        RunState(any_match: false, any_error: false, stopped_early: false));
-      if final.stopped_early and opts.quiet { 0 }
-      else if final.any_error { 2 }
-      else if final.any_match { 0 }
-      else { 1 }
+      let compiled_res: Result[Option[CompiledRegex@regex], RegexError@regex] =
+        if opts.fixed_strings { Ok(value: None()) }
+        else {
+          match compile_patterns@regex(all_pats, effective_icase, opts.word, opts.line_exact) {
+            Ok(re) => Ok(value: Some(value: re)),
+            Err(e) => Err(error: e)
+          }
+        };
+      match compiled_res {
+        Err(err) => {
+          print_error("grep: invalid regular expression: {}", err.message);
+          2
+        },
+        Ok(compiled) => {
+          let quiet_mode = opts.quiet or opts.files_with_matches or opts.files_without_match;
+          let search_opts = SearchOptions@search(
+            patterns: all_pats.map(|p| p.to_bytes()),
+            compiled_regex: compiled,
+            ignore_case: effective_icase,
+            invert: opts.invert,
+            word: opts.word,
+            line_exact: opts.line_exact,
+            only_matching: opts.only_matching,
+            count_only: opts.count_only,
+            quiet: quiet_mode,
+            max_count: opts.max_count,
+            need_line_numbers: opts.line_number
+          );
+          let input_paths = if opts.paths.len() == 0 {
+            if opts.recursive { ["."] } else { ["-"] }
+          } else { opts.paths };
+          let show_filename = match opts.filename_mode {
+            FileAlways() => true,
+            FileNever() => false,
+            FileAuto() => opts.recursive or input_paths.len() > 1
+          };
+          let items = collect_targets@walk(input_paths, opts.recursive);
+          let buf = raw_alloc(stream_chunk_size@search);
+          let final = process_items(items, 0, buf, opts, search_opts, show_filename,
+            RunState(any_match: false, any_error: false, stopped_early: false));
+          if final.stopped_early and opts.quiet { 0 }
+          else if final.any_error { 2 }
+          else if final.any_match { 0 }
+          else { 1 }
+        }
+      }
     }
   }
 }

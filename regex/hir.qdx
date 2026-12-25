@@ -1,0 +1,324 @@
+const max_repeat_expansion: i64 = 1000
+
+#[derive(Equal, Show, Report)]
+pub union Hir {
+  HirEmpty(),
+  HirByte(b: u8),
+  HirClass(ranges: List[ByteRange]),
+  HirAnchor(kind: AnchorKind),
+  HirConcat(items: List[Hir]),
+  HirAlt(branches: List[Hir]),
+  HirStar(inner: Hir, greedy: bool)
+}
+
+#[derive(Equal, Show, Report)]
+pub union ExtractedLiteral {
+  LitNone(),
+  LitExact(needle: bytes, ignore_case: bool),
+  LitRequired(needle: bytes, ignore_case: bool),
+  LitFirstBytes(starts: List[u8])
+}
+
+fn fold_byte_range(r: ByteRange) -> List[ByteRange] {
+  let lo = i64(r.lo);
+  let hi = i64(r.hi);
+  let up_lo = if lo < 65 { 65 } else { lo };
+  let up_hi = if hi > 90 { 90 } else { hi };
+  let low_lo = if lo < 97 { 97 } else { lo };
+  let low_hi = if hi > 122 { 122 } else { hi };
+  let mut out: List[ByteRange] = [r];
+  if up_lo <= up_hi { out = Cons(head: ByteRange(lo: u8(up_lo + 32), hi: u8(up_hi + 32)), tail: out); };
+  if low_lo <= low_hi { out = Cons(head: ByteRange(lo: u8(low_lo - 32), hi: u8(low_hi - 32)), tail: out); };
+  out
+}
+
+fn expand_icase_ranges(ranges: List[ByteRange], acc: List[ByteRange]) -> List[ByteRange] {
+  match ranges {
+    Nil() => acc,
+    Cons(head, tail) => expand_icase_ranges(tail, fold_byte_range(head) ++ acc)
+  }
+}
+
+fn merge_sorted_ranges(ranges: List[ByteRange], acc: List[ByteRange]) -> List[ByteRange] {
+  match ranges {
+    Nil() => acc.reverse(),
+    Cons(r, tail) => match acc {
+      Nil() => merge_sorted_ranges(tail, [r]),
+      Cons(prev, rest) =>
+        if i64(r.lo) <= i64(prev.hi) + 1 {
+          let hi = if r.hi > prev.hi { r.hi } else { prev.hi };
+          merge_sorted_ranges(tail, Cons(head: ByteRange(lo: prev.lo, hi: hi), tail: rest))
+        } else {
+          merge_sorted_ranges(tail, Cons(head: r, tail: acc))
+        }
+    }
+  }
+}
+
+fn normalize_ranges(ranges: List[ByteRange]) -> List[ByteRange] {
+  merge_sorted_ranges(ranges.sort_by(|r| i64(r.lo) * 256 + i64(r.hi)), [])
+}
+
+fn invert_ranges_loop(ranges: List[ByteRange], cur: i64, acc: List[ByteRange]) -> List[ByteRange] {
+  match ranges {
+    Nil() =>
+      if cur <= 255 { Cons(head: ByteRange(lo: u8(cur), hi: 255), tail: acc).reverse() }
+      else { acc.reverse() },
+    Cons(r, tail) => {
+      let lo = i64(r.lo);
+      let hi = i64(r.hi);
+      let next_acc = if cur < lo { Cons(head: ByteRange(lo: u8(cur), hi: u8(lo - 1)), tail: acc) } else { acc };
+      let next_cur = if hi + 1 > cur { hi + 1 } else { cur };
+      invert_ranges_loop(tail, next_cur, next_acc)
+    }
+  }
+}
+
+fn repeat_exact(inner: Hir, count: i64, acc: List[Hir]) -> List[Hir] {
+  if count <= 0 { acc } else { repeat_exact(inner, count - 1, Cons(head: inner, tail: acc)) }
+}
+
+fn repeat_optional(inner: Hir, count: i64, greedy: bool, acc: List[Hir]) -> List[Hir] {
+  if count <= 0 { acc }
+  else {
+    let opt = if greedy { HirAlt(branches: [inner, HirEmpty()]) } else { HirAlt(branches: [HirEmpty(), inner]) };
+    repeat_optional(inner, count - 1, greedy, Cons(head: opt, tail: acc))
+  }
+}
+
+fn lower_list(items: List[Ast], ignore_case: bool, acc: List[Hir]) -> Result[List[Hir], RegexError] {
+  match items {
+    Nil() => Ok(value: acc.reverse()),
+    Cons(head, tail) => {
+      let h = lower_ast(head, ignore_case)?;
+      lower_list(tail, ignore_case, Cons(head: h, tail: acc))
+    }
+  }
+}
+
+fn flatten_concat(items: List[Hir], acc: List[Hir]) -> List[Hir] {
+  match items {
+    Nil() => acc.reverse(),
+    Cons(head, tail) => match head {
+      HirEmpty() => flatten_concat(tail, acc),
+      HirConcat(inner) => flatten_concat(inner ++ tail, acc),
+      HirByte(_) | HirClass(_) | HirAnchor(_) | HirAlt(_) | HirStar(..) =>
+        flatten_concat(tail, Cons(head: head, tail: acc))
+    }
+  }
+}
+
+pub fn lower_ast(ast: Ast, ignore_case: bool) -> Result[Hir, RegexError] {
+  match ast {
+    AstEmpty() => Ok(value: HirEmpty()),
+    AstDot() => Ok(value: HirClass(ranges: [ByteRange(lo: 0, hi: 9), ByteRange(lo: 11, hi: 255)])),
+    AstAnchor(kind) => Ok(value: HirAnchor(kind: kind)),
+    AstLiteral(b) =>
+      if ignore_case and ((b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z')) {
+        let lo = if b >= 'A' and b <= 'Z' { b } else { b - 32 };
+        let hi = lo + 32;
+        Ok(value: HirClass(ranges: [ByteRange(lo: lo, hi: lo), ByteRange(lo: hi, hi: hi)]))
+      } else {
+        Ok(value: HirByte(b: b))
+      },
+    AstClass(negated, ranges) => {
+      let folded = if ignore_case { expand_icase_ranges(ranges, []) } else { ranges };
+      let norm = normalize_ranges(folded);
+      let final_ranges = if negated { invert_ranges_loop(norm, 0, []) } else { norm };
+      match final_ranges {
+        Cons(only, Nil()) => if only.lo == only.hi { Ok(value: HirByte(b: only.lo)) } else { Ok(value: HirClass(ranges: final_ranges)) },
+        Nil() | Cons(..) => Ok(value: HirClass(ranges: final_ranges))
+      }
+    },
+    AstConcat(items) => {
+      let lowered = flatten_concat(lower_list(items, ignore_case, [])?, []);
+      match lowered {
+        Nil() => Ok(value: HirEmpty()),
+        Cons(only, Nil()) => Ok(value: only),
+        Cons(..) => Ok(value: HirConcat(items: lowered))
+      }
+    },
+    AstAlt(branches) => {
+      let lowered = lower_list(branches, ignore_case, [])?;
+      Ok(value: HirAlt(branches: lowered))
+    },
+    AstRepeat(inner, min_v, max_opt, greedy) => {
+      let limit_check = match max_opt {
+        None() => min_v,
+        Some(mx) => mx
+      };
+      if limit_check > max_repeat_expansion {
+        Err(error: RegexError(pos: 0, message: "repetition count exceeds limit"))
+      } else {
+        let h = lower_ast(inner, ignore_case)?;
+        let req = repeat_exact(h, min_v, []);
+        let tail_items = match max_opt {
+          None() => [HirStar(inner: h, greedy: greedy)],
+          Some(mx) => repeat_optional(h, mx - min_v, greedy, [])
+        };
+        let all = flatten_concat(req ++ tail_items, []);
+        match all {
+          Nil() => Ok(value: HirEmpty()),
+          Cons(only, Nil()) => Ok(value: only),
+          Cons(..) => Ok(value: HirConcat(items: all))
+        }
+      }
+    }
+  }
+}
+
+fn single_literal_byte(h: Hir) -> Option[(u8, bool)] {
+  match h {
+    HirByte(b) => Some(value: (b, false)),
+    HirClass(ranges) => match ranges {
+      Cons(r1, Cons(r2, Nil())) =>
+        if r1.lo == r1.hi and r2.lo == r2.hi and r1.lo >= 'A' and r1.lo <= 'Z' and r2.lo == r1.lo + 32 {
+          Some(value: (r2.lo, true))
+        } else { None() },
+      Nil() | Cons(..) => None()
+    },
+    HirEmpty() | HirAnchor(_) | HirConcat(_) | HirAlt(_) | HirStar(..) => None()
+  }
+}
+
+fn bytes_from_vec(xs: Vec[u8]) -> bytes {
+  let out = raw_alloc(xs.len());
+  copy_vec_bytes(xs, 0, raw_addr(out));
+  out
+}
+
+fn copy_vec_bytes(xs: Vec[u8], idx: i64, dst: pointer) -> i64 {
+  if idx >= xs.len() { 0 }
+  else {
+    raw_poke(dst.offset(idx), i64(xs.at(idx)));
+    copy_vec_bytes(xs, idx + 1, dst)
+  }
+}
+
+record LitRun {
+  best_bytes: Vec[u8],
+  best_icase: bool,
+  cur_bytes: Vec[u8],
+  cur_icase: bool,
+  all_literal: bool
+}
+
+fn finish_run(run: LitRun) -> LitRun {
+  if run.cur_bytes.len() > run.best_bytes.len() {
+    LitRun(best_bytes: run.cur_bytes, best_icase: run.cur_icase, cur_bytes: empty_vec(), cur_icase: false, all_literal: run.all_literal)
+  } else {
+    LitRun(best_bytes: run.best_bytes, best_icase: run.best_icase, cur_bytes: empty_vec(), cur_icase: false, all_literal: run.all_literal)
+  }
+}
+
+fn scan_concat_literals(items: List[Hir], run: LitRun) -> LitRun {
+  match items {
+    Nil() => finish_run(run),
+    Cons(head, tail) => match single_literal_byte(head) {
+      Some(pair) => {
+        let (b, is_ic) = pair;
+        if run.cur_bytes.len() == 0 {
+          scan_concat_literals(tail, LitRun(best_bytes: run.best_bytes, best_icase: run.best_icase,
+            cur_bytes: empty_vec().push(b), cur_icase: is_ic, all_literal: run.all_literal))
+        } else if run.cur_icase == is_ic or (run.cur_icase and not is_ic) {
+          scan_concat_literals(tail, LitRun(best_bytes: run.best_bytes, best_icase: run.best_icase,
+            cur_bytes: run.cur_bytes.push(b), cur_icase: run.cur_icase, all_literal: run.all_literal))
+        } else {
+          let next_run = finish_run(run);
+          scan_concat_literals(tail, LitRun(best_bytes: next_run.best_bytes, best_icase: next_run.best_icase,
+            cur_bytes: empty_vec().push(b), cur_icase: is_ic, all_literal: false))
+        }
+      },
+      None() => {
+        let flushed = finish_run(run);
+        scan_concat_literals(tail, LitRun(best_bytes: flushed.best_bytes, best_icase: flushed.best_icase,
+          cur_bytes: empty_vec(), cur_icase: false, all_literal: false))
+      }
+    }
+  }
+}
+
+fn first_bytes_of(h: Hir, acc: List[u8]) -> Option[List[u8]] {
+  match h {
+    HirByte(b) => Some(value: if acc.contains(b) { acc } else { Cons(head: b, tail: acc) }),
+    HirClass(ranges) => ranges_to_small_bytes(ranges, acc),
+    HirConcat(items) => match items {
+      Nil() => None(),
+      Cons(head, tail) => match head {
+        HirAnchor(_) => first_bytes_of(HirConcat(items: tail), acc),
+        HirEmpty() | HirByte(_) | HirClass(_) | HirConcat(_) | HirAlt(_) | HirStar(..) => first_bytes_of(head, acc)
+      }
+    },
+    HirAlt(branches) => first_bytes_branches(branches, acc),
+    HirEmpty() | HirAnchor(_) | HirStar(..) => None()
+  }
+}
+
+fn ranges_to_small_bytes(ranges: List[ByteRange], acc: List[u8]) -> Option[List[u8]] {
+  match ranges {
+    Nil() => if acc.len() > 0 and acc.len() <= 3 { Some(value: acc) } else { None() },
+    Cons(r, tail) => {
+      let span = i64(r.hi) - i64(r.lo) + 1;
+      if span + acc.len() > 3 { None() }
+      else { ranges_to_small_bytes(tail, add_range_bytes(i64(r.lo), i64(r.hi), acc)) }
+    }
+  }
+}
+
+fn add_range_bytes(lo: i64, hi: i64, acc: List[u8]) -> List[u8] {
+  if lo > hi { acc }
+  else {
+    let b = u8(lo);
+    let next = if acc.contains(b) { acc } else { Cons(head: b, tail: acc) };
+    add_range_bytes(lo + 1, hi, next)
+  }
+}
+
+fn first_bytes_branches(branches: List[Hir], acc: List[u8]) -> Option[List[u8]] {
+  match branches {
+    Nil() => if acc.len() > 0 and acc.len() <= 3 { Some(value: acc) } else { None() },
+    Cons(head, tail) => match first_bytes_of(head, acc) {
+      None() => None(),
+      Some(next) => if next.len() > 3 { None() } else { first_bytes_branches(tail, next) }
+    }
+  }
+}
+
+pub fn extract_literal(hir: Hir) -> ExtractedLiteral {
+  match single_literal_byte(hir) {
+    Some(pair) => {
+      let (b, ic) = pair;
+      LitExact(needle: b.byte(), ignore_case: ic)
+    },
+    None() => match hir {
+      HirConcat(items) => {
+        let run = scan_concat_literals(items, LitRun(best_bytes: empty_vec(), best_icase: false,
+          cur_bytes: empty_vec(), cur_icase: false, all_literal: true));
+        if run.best_bytes.len() > 0 {
+          let needle = bytes_from_vec(run.best_bytes);
+          if run.all_literal { LitExact(needle: needle, ignore_case: run.best_icase) }
+          else { LitRequired(needle: needle, ignore_case: run.best_icase) }
+        } else {
+          match first_bytes_of(hir, []) {
+            Some(bs) => LitFirstBytes(starts: bs),
+            None() => LitNone()
+          }
+        }
+      },
+      HirEmpty() | HirByte(_) | HirClass(_) | HirAnchor(_) | HirAlt(_) | HirStar(..) =>
+        match first_bytes_of(hir, []) {
+          Some(bs) => LitFirstBytes(starts: bs),
+          None() => LitNone()
+        }
+    }
+  }
+}
+test extract_literal_detects_exact_required_and_first_bytes {
+  let exact = extract_literal(lower_ast(parse_regex("hello").unwrap(), false).unwrap());
+  let req = extract_literal(lower_ast(parse_regex("fn [a-z_]+\\(").unwrap(), false).unwrap());
+  let first = extract_literal(lower_ast(parse_regex("foo|bar").unwrap(), false).unwrap());
+  let has_two_starts = match first { LitFirstBytes(bs) => bs.len() == 2, LitNone() | LitExact(..) | LitRequired(..) => false };
+  exact == LitExact(needle: "hello", ignore_case: false)
+    and req == LitRequired(needle: "fn ", ignore_case: false)
+    and has_two_starts == true
+}

@@ -1,0 +1,351 @@
+#[derive(Equal, Show, Report)]
+pub record Span {
+  start: i64,
+  end: i64
+}
+
+pub union State {
+  StByte(b: u8, next: i64),
+  StClass(ranges: List[ByteRange], next: i64),
+  StAnchor(kind: AnchorKind, next: i64),
+  StSplit(first: i64, second: i64),
+  StGoto(next: i64),
+  StMatch()
+}
+
+pub record CompiledRegex {
+  states: Vec[State],
+  start: i64,
+  literal: ExtractedLiteral
+}
+
+record CompileOut {
+  states: Vec[State],
+  entry: i64
+}
+
+fn is_word_ch(b: u8) -> bool {
+  (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_'
+}
+
+fn byte_in_ranges(b: u8, ranges: List[ByteRange]) -> bool {
+  match ranges {
+    Nil() => false,
+    Cons(r, tail) =>
+      if b < r.lo { false }
+      else if b <= r.hi { true }
+      else { byte_in_ranges(b, tail) }
+  }
+}
+
+fn compile_concat_rev(items: List[Hir], states: Vec[State], after: i64) -> CompileOut {
+  match items {
+    Nil() => CompileOut(states: states, entry: after),
+    Cons(head, tail) => {
+      let step = compile_hir(head, states, after);
+      compile_concat_rev(tail, step.states, step.entry)
+    }
+  }
+}
+
+fn compile_alt_list(branches: List[Hir], states: Vec[State], after: i64) -> CompileOut {
+  match branches {
+    Nil() => CompileOut(states: states, entry: after),
+    Cons(only, Nil()) => compile_hir(only, states, after),
+    Cons(head, tail) => {
+      let left = compile_hir(head, states, after);
+      let right = compile_alt_list(tail, left.states, after);
+      let id = right.states.len();
+      CompileOut(states: right.states.push(StSplit(first: left.entry, second: right.entry)), entry: id)
+    }
+  }
+}
+
+fn compile_hir(h: Hir, states: Vec[State], after: i64) -> CompileOut {
+  match h {
+    HirEmpty() => CompileOut(states: states, entry: after),
+    HirByte(b) => {
+      let id = states.len();
+      CompileOut(states: states.push(StByte(b: b, next: after)), entry: id)
+    },
+    HirClass(ranges) => {
+      let id = states.len();
+      CompileOut(states: states.push(StClass(ranges: ranges, next: after)), entry: id)
+    },
+    HirAnchor(kind) => {
+      let id = states.len();
+      CompileOut(states: states.push(StAnchor(kind: kind, next: after)), entry: id)
+    },
+    HirConcat(items) => compile_concat_rev(items.reverse(), states, after),
+    HirAlt(branches) => compile_alt_list(branches, states, after),
+    HirStar(inner, greedy) => {
+      let split_id = states.len();
+      let with_placeholder = states.push(StGoto(next: after));
+      let body = compile_hir(inner, with_placeholder, split_id);
+      let split = if greedy { StSplit(first: body.entry, second: after) }
+        else { StSplit(first: after, second: body.entry) };
+      CompileOut(states: body.states.with_at(split_id, split), entry: split_id)
+    }
+  }
+}
+
+fn wrap_ast(ast: Ast, word: bool, line_exact: bool) -> Ast {
+  let with_word = if word {
+    AstConcat(items: [AstAnchor(kind: AncWordBoundary()), ast, AstAnchor(kind: AncWordBoundary())])
+  } else { ast };
+  if line_exact {
+    AstConcat(items: [AstAnchor(kind: AncLineStart()), with_word, AstAnchor(kind: AncLineEnd())])
+  } else { with_word }
+}
+
+fn parse_all_patterns(patterns: List[string], word: bool, line_exact: bool, acc: List[Ast]) -> Result[List[Ast], RegexError] {
+  match patterns {
+    Nil() => Ok(value: acc.reverse()),
+    Cons(head, tail) => {
+      let a = wrap_ast(parse_regex(head)?, word, line_exact);
+      parse_all_patterns(tail, word, line_exact, Cons(head: a, tail: acc))
+    }
+  }
+}
+
+pub fn compile_patterns(patterns: List[string], ignore_case: bool, word: bool, line_exact: bool) -> Result[CompiledRegex, RegexError] {
+  let asts = parse_all_patterns(patterns, word, line_exact, [])?;
+  let combined = match asts {
+    Nil() => AstEmpty(),
+    Cons(only, Nil()) => only,
+    Cons(..) => AstAlt(branches: asts)
+  };
+  let hir = lower_ast(combined, ignore_case)?;
+  let lit = extract_literal(hir);
+  let init = empty_vec().push(StMatch());
+  let built = compile_hir(hir, init, 0);
+  Ok(value: CompiledRegex(states: built.states, start: built.entry, literal: lit))
+}
+
+pub fn compile_regex(pattern: string, ignore_case: bool, word: bool, line_exact: bool) -> Result[CompiledRegex, RegexError] {
+  compile_patterns([pattern], ignore_case, word, line_exact)
+}
+
+fn anchor_holds(kind: AnchorKind, data: bytes, line_start: i64, line_end: i64, pos: i64) -> bool {
+  match kind {
+    AncLineStart() => pos == line_start,
+    AncLineEnd() => pos == line_end,
+    AncWordBoundary() => {
+      let left_w = pos > line_start and is_word_ch(data.byte_at(pos - 1));
+      let right_w = pos < line_end and is_word_ch(data.byte_at(pos));
+      left_w != right_w
+    },
+    AncNotWordBoundary() => {
+      let left_w = pos > line_start and is_word_ch(data.byte_at(pos - 1));
+      let right_w = pos < line_end and is_word_ch(data.byte_at(pos));
+      left_w == right_w
+    }
+  }
+}
+
+fn make_zeros(n: i64, acc: Vec[i64]) -> Vec[i64] {
+  if n <= 0 { acc } else { make_zeros(n - 1, acc.push(0)) }
+}
+
+record BoolSet {
+  list: Vec[i64],
+  seen: Vec[i64],
+  matched: bool
+}
+
+fn add_bool_state(states: Vec[State], id: i64, gen: i64, data: bytes,
+  line_start: i64, line_end: i64, pos: i64, set: BoolSet) -> BoolSet {
+  if set.seen.at(id) == gen { set }
+  else {
+    let next_seen = set.seen.with_at(id, gen);
+    match states.at(id) {
+      StMatch() => BoolSet(list: set.list, seen: next_seen, matched: true),
+      StGoto(next) => add_bool_state(states, next, gen, data, line_start, line_end, pos,
+        BoolSet(list: set.list, seen: next_seen, matched: set.matched)),
+      StSplit(first, second) => {
+        let s1 = add_bool_state(states, first, gen, data, line_start, line_end, pos,
+          BoolSet(list: set.list, seen: next_seen, matched: set.matched));
+        if s1.matched { s1 }
+        else { add_bool_state(states, second, gen, data, line_start, line_end, pos, s1) }
+      },
+      StAnchor(kind, next) =>
+        if anchor_holds(kind, data, line_start, line_end, pos) {
+          add_bool_state(states, next, gen, data, line_start, line_end, pos,
+            BoolSet(list: set.list, seen: next_seen, matched: set.matched))
+        } else {
+          BoolSet(list: set.list, seen: next_seen, matched: set.matched)
+        },
+      StByte(..) | StClass(..) =>
+        BoolSet(list: set.list.push(id), seen: next_seen, matched: set.matched)
+    }
+  }
+}
+
+fn step_bool_states(states: Vec[State], cur: Vec[i64], idx: i64, b: u8, gen: i64,
+  data: bytes, line_start: i64, line_end: i64, next_pos: i64, next_set: BoolSet) -> BoolSet {
+  if idx >= cur.len() or next_set.matched { next_set }
+  else {
+    let st = states.at(cur.at(idx));
+    let updated = match st {
+      StByte(wanted, next) =>
+        if b == wanted { add_bool_state(states, next, gen, data, line_start, line_end, next_pos, next_set) }
+        else { next_set },
+      StClass(ranges, next) =>
+        if byte_in_ranges(b, ranges) { add_bool_state(states, next, gen, data, line_start, line_end, next_pos, next_set) }
+        else { next_set },
+      StAnchor(..) | StSplit(..) | StGoto(_) | StMatch() => next_set
+    };
+    step_bool_states(states, cur, idx + 1, b, gen, data, line_start, line_end, next_pos, updated)
+  }
+}
+
+fn is_match_loop(re: CompiledRegex, data: bytes, line_start: i64, line_end: i64,
+  pos: i64, gen: i64, cur: Vec[i64], seen: Vec[i64]) -> bool {
+  let with_start = add_bool_state(re.states, re.start, gen, data, line_start, line_end, pos,
+    BoolSet(list: cur, seen: seen, matched: false));
+  if with_start.matched { true }
+  else if pos >= line_end { false }
+  else {
+    let b = data.byte_at(pos);
+    let next_gen = gen + 1;
+    let stepped = step_bool_states(re.states, with_start.list, 0, b, next_gen, data, line_start, line_end, pos + 1,
+      BoolSet(list: empty_vec(), seen: with_start.seen, matched: false));
+    if stepped.matched { true }
+    else { is_match_loop(re, data, line_start, line_end, pos + 1, next_gen, stepped.list, stepped.seen) }
+  }
+}
+
+pub fn is_match_slice(re: CompiledRegex, data: bytes, line_start: i64, line_end: i64) -> bool {
+  let seen = make_zeros(re.states.len(), empty_vec());
+  is_match_loop(re, data, line_start, line_end, line_start, 1, empty_vec(), seen)
+}
+test nfa_stays_linear_on_pathological_pattern {
+  let evil = compile_regex("a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaa", false, false, false).unwrap();
+  let input: bytes = "aaaaaaaaaaaaaaaaaaaa";
+  is_match_slice(evil, input, 0, input.len()) == true
+}
+
+record Thread {
+  state: i64,
+  start: i64
+}
+
+record SpanSet {
+  list: Vec[Thread],
+  seen: Vec[i64],
+  best: Option[Span]
+}
+
+fn better_span(current: Option[Span], cand_start: i64, cand_end: i64) -> Option[Span] {
+  match current {
+    None() => Some(value: Span(start: cand_start, end: cand_end)),
+    Some(prev) =>
+      if cand_start < prev.start { Some(value: Span(start: cand_start, end: cand_end)) }
+      else if cand_start == prev.start and cand_end > prev.end { Some(value: Span(start: cand_start, end: cand_end)) }
+      else { current }
+  }
+}
+
+fn add_span_state(states: Vec[State], id: i64, mstart: i64, gen: i64, data: bytes,
+  line_start: i64, line_end: i64, pos: i64, set: SpanSet) -> SpanSet {
+  if set.seen.at(id) == gen { set }
+  else {
+    let next_seen = set.seen.with_at(id, gen);
+    match states.at(id) {
+      StMatch() => SpanSet(list: set.list, seen: next_seen, best: better_span(set.best, mstart, pos)),
+      StGoto(next) => add_span_state(states, next, mstart, gen, data, line_start, line_end, pos,
+        SpanSet(list: set.list, seen: next_seen, best: set.best)),
+      StSplit(first, second) => {
+        let s1 = add_span_state(states, first, mstart, gen, data, line_start, line_end, pos,
+          SpanSet(list: set.list, seen: next_seen, best: set.best));
+        add_span_state(states, second, mstart, gen, data, line_start, line_end, pos, s1)
+      },
+      StAnchor(kind, next) =>
+        if anchor_holds(kind, data, line_start, line_end, pos) {
+          add_span_state(states, next, mstart, gen, data, line_start, line_end, pos,
+            SpanSet(list: set.list, seen: next_seen, best: set.best))
+        } else {
+          SpanSet(list: set.list, seen: next_seen, best: set.best)
+        },
+      StByte(..) | StClass(..) =>
+        SpanSet(list: set.list.push(Thread(state: id, start: mstart)), seen: next_seen, best: set.best)
+    }
+  }
+}
+
+fn step_span_states(states: Vec[State], cur: Vec[Thread], idx: i64, b: u8, gen: i64,
+  data: bytes, line_start: i64, line_end: i64, next_pos: i64, next_set: SpanSet) -> SpanSet {
+  if idx >= cur.len() { next_set }
+  else {
+    let th = cur.at(idx);
+    let updated = match states.at(th.state) {
+      StByte(wanted, next) =>
+        if b == wanted { add_span_state(states, next, th.start, gen, data, line_start, line_end, next_pos, next_set) }
+        else { next_set },
+      StClass(ranges, next) =>
+        if byte_in_ranges(b, ranges) { add_span_state(states, next, th.start, gen, data, line_start, line_end, next_pos, next_set) }
+        else { next_set },
+      StAnchor(..) | StSplit(..) | StGoto(_) | StMatch() => next_set
+    };
+    step_span_states(states, cur, idx + 1, b, gen, data, line_start, line_end, next_pos, updated)
+  }
+}
+
+fn find_first_loop(re: CompiledRegex, data: bytes, line_start: i64, line_end: i64,
+  pos: i64, gen: i64, cur: Vec[Thread], seen: Vec[i64], best: Option[Span]) -> Option[Span] {
+  let with_start = match best {
+    None() => add_span_state(re.states, re.start, pos, gen, data, line_start, line_end, pos,
+      SpanSet(list: cur, seen: seen, best: best)),
+    Some(_) => SpanSet(list: cur, seen: seen, best: best)
+  };
+  if pos >= line_end or (with_start.best != None() and with_start.list.len() == 0) {
+    with_start.best
+  } else {
+    let b = data.byte_at(pos);
+    let next_gen = gen + 1;
+    let stepped = step_span_states(re.states, with_start.list, 0, b, next_gen, data, line_start, line_end, pos + 1,
+      SpanSet(list: empty_vec(), seen: with_start.seen, best: with_start.best));
+    find_first_loop(re, data, line_start, line_end, pos + 1, next_gen, stepped.list, stepped.seen, stepped.best)
+  }
+}
+
+pub fn find_first_span(re: CompiledRegex, data: bytes, line_start: i64, line_end: i64, from: i64) -> Option[Span] {
+  if from > line_end { None() }
+  else {
+    let seen = make_zeros(re.states.len(), empty_vec());
+    find_first_loop(re, data, line_start, line_end, from, 1, empty_vec(), seen, None())
+  }
+}
+
+fn find_all_loop(re: CompiledRegex, data: bytes, line_start: i64, line_end: i64, from: i64, acc: Vec[Span]) -> Vec[Span] {
+  if from > line_end { acc }
+  else {
+    match find_first_span(re, data, line_start, line_end, from) {
+      None() => acc,
+      Some(sp) => {
+        let next_acc = if sp.end > sp.start { acc.push(sp) } else { acc };
+        let next_from = if sp.end > from { sp.end } else { from + 1 };
+        find_all_loop(re, data, line_start, line_end, next_from, next_acc)
+      }
+    }
+  }
+}
+
+pub fn find_all_spans(re: CompiledRegex, data: bytes, line_start: i64, line_end: i64) -> Vec[Span] {
+  find_all_loop(re, data, line_start, line_end, line_start, empty_vec())
+}
+
+test nfa_matches_anchors_classes_quantifiers_and_word_boundaries {
+  let re1 = compile_regex("^fn [a-z_]+\\(", false, false, false).unwrap();
+  let re2 = compile_regex("foo|bar[0-9]{2}", true, false, false).unwrap();
+  let re3 = compile_regex("cat", false, true, false).unwrap();
+  let s1: bytes = "fn my_func(x: i64)";
+  let s2: bytes = "pub fn my_func(x: i64)";
+  let s3: bytes = "prefix BAR42 suffix";
+  let s4: bytes = "concatenate cat dog";
+  is_match_slice(re1, s1, 0, s1.len()) == true
+    and is_match_slice(re1, s2, 0, s2.len()) == false
+    and is_match_slice(re2, s3, 0, s3.len()) == true
+    and is_match_slice(re3, s4, 0, s4.len()) == true
+    and find_all_spans(re3, s4, 0, s4.len()).to_list() == [Span(start: 12, end: 15)]
+}
