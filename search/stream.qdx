@@ -20,83 +20,62 @@ fn reached_stream_limit(max_count: Option[i64], done: i64) -> bool {
   }
 }
 
+fn has_enough(opts: SearchOptions, count: i64, is_binary: bool) -> bool {
+  reached_stream_limit(opts.max_count, count) or (count > 0 and (opts.quiet or is_binary))
+}
+
 fn grow_buffer(buf: bytes, used: i64) -> bytes {
   let bigger = raw_alloc(buf.len() * 2);
   if used > 0 { raw_copy(raw_addr(buf), raw_addr(bigger), used); };
   bigger
 }
 
-fn stream_loop(path: string, f: File@std/os/sys/fs, buf: bytes, carry: i64,
-  base_line: i64, first_chunk: bool, check_binary: bool, binary_without_match: bool,
-  opts: SearchOptions, total_count: i64, any_match: bool, is_binary: bool,
-  on_hits: fn(bytes, Vec[LineHit]) -> ()) -> Result[StreamOutcome, IoError@std/os] using (io) {
-  if reached_stream_limit(opts.max_count, total_count) or (any_match and opts.quiet) {
-    Ok(value: StreamOutcome(matched: any_match, count: total_count, is_binary: is_binary))
-  } else {
-    let space = buf.len() - carry;
-    let got = f.read_into(raw_addr(buf).offset(carry), space).or_io_error@std/os(path)?;
+fn search_stream(path: string, f: File@std/os/sys/fs, first_buf: bytes, check_binary: bool, binary_without_match: bool,
+  opts: SearchOptions, on_hits: fn(bytes, Vec[LineHit]) -> ()) -> Result[StreamOutcome, IoError@std/os] using (io) {
+  let mut buf = first_buf;
+  let mut carry = 0;
+  let mut base_line = 1;
+  let mut is_first = true;
+  let mut is_binary = false;
+  let mut count = 0;
+  while not has_enough(opts, count, is_binary) {
+    let got = f.read_into(raw_addr(buf).offset(carry), buf.len() - carry).or_io_error@std/os(path)?;
     let total = carry + got;
-    let probed_bin = if first_chunk and check_binary {
-      let probe = if total < 8192 { total } else { 8192 };
-      has_zero_byte(buf, probe)
-    } else { is_binary };
-    if probed_bin and binary_without_match {
-      Ok(value: StreamOutcome(matched: false, count: 0, is_binary: true))
-    } else if got == 0 {
-      if total == 0 {
-        Ok(value: StreamOutcome(matched: any_match, count: total_count, is_binary: probed_bin))
-      } else {
-        let mut chunk_opts = opts;
-        chunk_opts.max_count = remaining_limit(opts.max_count, total_count);
-        if probed_bin { chunk_opts.quiet = true; };
-        let res = region {
-          let r = search_bytes_range(buf, total, base_line, chunk_opts);
-          if not probed_bin and r.hits.len() > 0 { on_hits(buf, r.hits); };
-          r.count
-        };
-        Ok(value: StreamOutcome(matched: any_match or res > 0, count: total_count + res, is_binary: probed_bin))
-      }
-    } else {
-      let last_nl = memrchr(buf, '\n', total);
-      if last_nl < 0 {
-        let next_buf = if total == buf.len() { grow_buffer(buf, total) } else { buf };
-        stream_loop(path, f, next_buf, total, base_line, false, check_binary, binary_without_match,
-          opts, total_count, any_match, probed_bin, on_hits)
-      } else {
-        let scan_end = last_nl + 1;
-        let mut chunk_opts = opts;
-        chunk_opts.max_count = remaining_limit(opts.max_count, total_count);
-        if probed_bin { chunk_opts.quiet = true; };
-        let chunk_count = region {
-          let r = search_bytes_range(buf, scan_end, base_line, chunk_opts);
-          if not probed_bin and r.hits.len() > 0 { on_hits(buf, r.hits); };
-          r.count
-        };
-        let next_matched = any_match or chunk_count > 0;
-        let next_count = total_count + chunk_count;
-        if (next_matched and (opts.quiet or probed_bin)) or reached_stream_limit(opts.max_count, next_count) {
-          Ok(value: StreamOutcome(matched: next_matched, count: next_count, is_binary: probed_bin))
-        } else {
-          let next_line = if opts.need_line_numbers { base_line + count_byte(buf, '\n', 0, scan_end) } else { base_line };
-          let rem = total - scan_end;
-          if rem > 0 { raw_copy(raw_addr(buf).offset(scan_end), raw_addr(buf), rem); };
-          stream_loop(path, f, buf, rem, next_line, false, check_binary, binary_without_match,
-            opts, next_count, next_matched, probed_bin, on_hits)
-        }
-      }
+    if is_first and check_binary { is_binary = has_zero_byte(buf, if total < 8192 { total } else { 8192 }); }
+    is_first = false;
+    if is_binary and binary_without_match { count = 0; break; }
+    let scan_end = if got == 0 { total } else { memrchr(buf, '\n', total) + 1 };
+    if scan_end > 0 {
+      let mut chunk_opts = opts;
+      chunk_opts.max_count = remaining_limit(opts.max_count, count);
+      if is_binary { chunk_opts.quiet = true; }
+      let shows_hits = not is_binary;
+      let chunk = buf;
+      let first_line = base_line;
+      let chunk_count = region {
+        let r = search_bytes_range(chunk, scan_end, first_line, chunk_opts);
+        if shows_hits and r.hits.len() > 0 { on_hits(chunk, r.hits); };
+        r.count
+      };
+      count = count + chunk_count;
+      if got == 0 or has_enough(opts, count, is_binary) { break; }
+      if opts.need_line_numbers { base_line = base_line + count_byte(buf, '\n', 0, scan_end); }
     }
+    if got == 0 { break; }
+    carry = total - scan_end;
+    if scan_end > 0 and carry > 0 { raw_copy(raw_addr(buf).offset(scan_end), raw_addr(buf), carry); }
+    if carry == buf.len() { buf = grow_buffer(buf, carry); }
   }
+  Ok(value: StreamOutcome(matched: count > 0, count: count, is_binary: is_binary))
 }
 
 pub fn search_file_stream(path: string, buf: bytes, check_binary: bool, binary_without_match: bool,
   opts: SearchOptions, on_hits: fn(bytes, Vec[LineHit]) -> ()) -> Result[StreamOutcome, IoError@std/os] using (io) {
   if path == "-" {
-    stream_loop("<stdin>", standard_input@std/os/sys/fs(), buf, 0, 1, true, check_binary, binary_without_match,
-      opts, 0, false, false, on_hits)
+    search_stream("<stdin>", standard_input@std/os/sys/fs(), buf, check_binary, binary_without_match, opts, on_hits)
   } else {
     let f = open_reading@std/os/sys/fs(path.to_bytes()).or_io_error@std/os(path)?;
-    let res = stream_loop(path, f, buf, 0, 1, true, check_binary, binary_without_match,
-      opts, 0, false, false, on_hits);
+    let res = search_stream(path, f, buf, check_binary, binary_without_match, opts, on_hits);
     f.close_file();
     res
   }
