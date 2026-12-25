@@ -1,0 +1,140 @@
+const grep_version: string = "qdx-grep 0.1.0"
+
+const binary_probe_bytes: i64 = 8192
+
+record RunState {
+  any_match: bool,
+  any_error: bool,
+  stopped_early: bool
+}
+
+fn collect_args(idx: i64, count: i64, acc: List[string]) -> List[string] using (arguments) {
+  if idx >= count { acc.reverse() }
+  else { collect_args(idx + 1, count, Cons(head: arg@std/os(idx), tail: acc)) }
+}
+
+fn has_uppercase_ascii(text: string, idx: i64) -> bool {
+  if idx >= text.len() { false }
+  else {
+    let b = text.byte_at(idx);
+    if b >= 'A' and b <= 'Z' { true } else { has_uppercase_ascii(text, idx + 1) }
+  }
+}
+
+fn any_uppercase(pats: List[string]) -> bool {
+  pats.any(|p| has_uppercase_ascii(p, 0))
+}
+
+fn load_pattern_files(files: List[string], acc: List[string]) -> Result[List[string], string] using (io) {
+  match files {
+    Nil() => Ok(value: acc),
+    Cons(path, tail) => match read_text@std/os(path) {
+      Err(e) => Err(error: format("{path}: {e}")),
+      Ok(text) => load_pattern_files(tail, acc ++ text.lines())
+    }
+  }
+}
+
+fn write_bytes_stdout(data: bytes) -> () using (io) {
+  if data.len() > 0 { print_part("{}", raw_string(data)); }
+}
+
+fn process_items(items: Vec[WalkItem@walk], idx: i64, buf: bytes, opts: GrepOptions@cli,
+  search_opts: SearchOptions@search, show_filename: bool, state: RunState) -> RunState using (io) {
+  if idx >= items.len() or state.stopped_early { state }
+  else {
+    let check_bin = opts.binary_mode != BinText@cli();
+    let skip_bin = opts.binary_mode == BinWithoutMatch@cli();
+    let next_state = match items.at(idx) {
+      WalkError(path, msg) => {
+        if not opts.no_messages { print_error("grep: {path}: {msg}"); };
+        RunState(any_match: state.any_match, any_error: true, stopped_early: false)
+      },
+      WalkFile(path) => {
+        let display = if path == "-" { "(standard input)" } else { path };
+        let res = search_file_stream@search(path, buf, check_bin, skip_bin, search_opts, |data, hits| {
+          if not opts.quiet and not opts.files_with_matches and not opts.files_without_match and not opts.count_only {
+            write_bytes_stdout(format_hits@output(data, hits, display, show_filename, opts.line_number));
+          }
+        });
+        match res {
+          Err(e) => {
+            if not opts.no_messages { print_error("grep: {path}: {e}"); };
+            RunState(any_match: state.any_match, any_error: true, stopped_early: false)
+          },
+          Ok(outcome) => {
+            if outcome.is_binary and outcome.matched and not opts.quiet {
+              if opts.files_with_matches { print("{display}"); }
+              else if opts.count_only { print_part("{}", format_count@output(outcome.count, display, show_filename)); }
+              else { print("grep: {display}: binary file matches"); }
+            } else if not outcome.is_binary and not opts.quiet {
+              if opts.files_with_matches {
+                if outcome.matched { print("{display}"); };
+              } else if opts.files_without_match {
+                if not outcome.matched { print("{display}"); };
+              } else if opts.count_only {
+                print_part("{}", format_count@output(outcome.count, display, show_filename));
+              };
+            };
+            let stop = outcome.matched and opts.quiet;
+            RunState(any_match: state.any_match or outcome.matched, any_error: state.any_error, stopped_early: stop)
+          }
+        }
+      }
+    };
+    process_items(items, idx + 1, buf, opts, search_opts, show_filename, next_state)
+  }
+}
+
+fn run_grep(opts: GrepOptions@cli) -> i64 using (io) {
+  match load_pattern_files(opts.pattern_files, opts.patterns) {
+    Err(msg) => {
+      if not opts.no_messages { print_error("grep: {msg}"); };
+      2
+    },
+    Ok(all_pats) => {
+      let effective_icase = opts.ignore_case or (opts.smart_case and not any_uppercase(all_pats));
+      let quiet_mode = opts.quiet or opts.files_with_matches or opts.files_without_match;
+      let search_opts = SearchOptions@search(
+        patterns: all_pats.map(|p| p.to_bytes()),
+        ignore_case: effective_icase,
+        invert: opts.invert,
+        word: opts.word,
+        line_exact: opts.line_exact,
+        count_only: opts.count_only,
+        quiet: quiet_mode,
+        max_count: opts.max_count,
+        need_line_numbers: opts.line_number
+      );
+      let input_paths = if opts.paths.len() == 0 {
+        if opts.recursive { ["."] } else { ["-"] }
+      } else { opts.paths };
+      let show_filename = match opts.filename_mode {
+        FileAlways() => true,
+        FileNever() => false,
+        FileAuto() => opts.recursive or input_paths.len() > 1
+      };
+      let items = collect_targets@walk(input_paths, opts.recursive);
+      let buf = raw_alloc(stream_chunk_size@search);
+      let final = process_items(items, 0, buf, opts, search_opts, show_filename,
+        RunState(any_match: false, any_error: false, stopped_early: false));
+      if final.stopped_early and opts.quiet { 0 }
+      else if final.any_error { 2 }
+      else if final.any_match { 0 }
+      else { 1 }
+    }
+  }
+}
+
+fn main() -> i64 {
+  let args = collect_args(1, arg_count@std/os(), []);
+  match parse_args@cli(args) {
+    ShowHelp() => { print_part("{}", help_text@cli()); 0 },
+    ShowVersion() => { print("{grep_version}"); 0 },
+    ArgError(msg) => {
+      print_error("grep: {msg}\nTry 'grep --help' for more information.");
+      2
+    },
+    RunGrep(opts) => run_grep(opts)
+  }
+}

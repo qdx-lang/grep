@@ -1,0 +1,175 @@
+#[derive(Equal, Show, Report)]
+pub record LineHit {
+  line_number: i64,
+  start: i64,
+  end: i64
+}
+
+pub record SearchOptions {
+  patterns: List[bytes],
+  ignore_case: bool,
+  invert: bool,
+  word: bool,
+  line_exact: bool,
+  count_only: bool,
+  quiet: bool,
+  max_count: Option[i64],
+  need_line_numbers: bool
+}
+
+pub record SearchResult {
+  matched: bool,
+  count: i64,
+  hits: Vec[LineHit]
+}
+
+fn prepare_patterns(patterns: List[bytes], ignore_case: bool) -> List[bytes] {
+  if ignore_case { patterns.map(|p| to_lower_bytes(p)) } else { patterns }
+}
+
+fn word_bounded_at(data: bytes, line_start: i64, line_end: i64, pos: i64, len: i64) -> bool {
+  let left_ok = pos <= line_start or not is_word_byte(data.byte_at(pos - 1));
+  let right_ok = pos + len >= line_end or not is_word_byte(data.byte_at(pos + len));
+  left_ok and right_ok
+}
+
+fn find_word_in_line(data: bytes, pat: bytes, ignore_case: bool, line_start: i64, line_end: i64, from: i64) -> bool {
+  let plen = pat.len();
+  if from + plen > line_end { false }
+  else {
+    let hit = if ignore_case { memmem_icase(data, pat, from) } else { memmem(data, pat, from) };
+    if hit + plen > line_end { false }
+    else if word_bounded_at(data, line_start, line_end, hit, plen) { true }
+    else { find_word_in_line(data, pat, ignore_case, line_start, line_end, hit + 1) }
+  }
+}
+
+fn pattern_matches_line(data: bytes, pat: bytes, ignore_case: bool, word: bool, line_exact: bool,
+  line_start: i64, line_end: i64) -> bool {
+  let plen = pat.len();
+  let llen = line_end - line_start;
+  if line_exact {
+    if plen != llen { false }
+    else if ignore_case { bytes_equal_icase_at(data, pat, line_start, 0) }
+    else { data.starts_at(pat, line_start) }
+  } else if plen == 0 {
+    true
+  } else if word {
+    find_word_in_line(data, pat, ignore_case, line_start, line_end, line_start)
+  } else if plen > llen {
+    false
+  } else {
+    let hit = if ignore_case { memmem_icase(data, pat, line_start) } else { memmem(data, pat, line_start) };
+    hit + plen <= line_end
+  }
+}
+
+fn any_pattern_matches_line(data: bytes, pats: List[bytes], ignore_case: bool, word: bool, line_exact: bool,
+  line_start: i64, line_end: i64) -> bool {
+  match pats {
+    Nil() => false,
+    Cons(head, tail) =>
+      if pattern_matches_line(data, head, ignore_case, word, line_exact, line_start, line_end) { true }
+      else { any_pattern_matches_line(data, tail, ignore_case, word, line_exact, line_start, line_end) }
+  }
+}
+
+fn reached_limit(count: i64, max_count: Option[i64]) -> bool {
+  match max_count {
+    None() => false,
+    Some(limit) => count >= limit
+  }
+}
+
+fn fast_single_loop(data: bytes, limit: i64, pat: bytes, ignore_case: bool, opts: SearchOptions,
+  from: i64, prev_line_pos: i64, prev_line_num: i64, count: i64, hits: Vec[LineHit]) -> SearchResult {
+  if from >= limit or reached_limit(count, opts.max_count) {
+    SearchResult(matched: count > 0, count: count, hits: hits)
+  } else {
+    let pos = if ignore_case { memmem_icase_to(data, limit, pat, from) } else { memmem_to(data, limit, pat, from) };
+    if pos >= limit {
+      SearchResult(matched: count > 0, count: count, hits: hits)
+    } else if opts.quiet {
+      SearchResult(matched: true, count: 1, hits: hits)
+    } else {
+      let line_start = memrchr(data, '\n', pos) + 1;
+      let nl = memchr_to(data, limit, '\n', pos);
+      let line_end = nl;
+      let next_from = if nl < limit { nl + 1 } else { limit };
+      let line_num = if opts.need_line_numbers {
+        prev_line_num + count_byte(data, '\n', prev_line_pos, line_start)
+      } else { 0 };
+      let next_hits = if opts.count_only { hits }
+        else { hits.push(LineHit(line_number: line_num, start: line_start, end: line_end)) };
+      let next_prev_num = if opts.need_line_numbers { line_num + 1 } else { 0 };
+      fast_single_loop(data, limit, pat, ignore_case, opts, next_from, next_from, next_prev_num, count + 1, next_hits)
+    }
+  }
+}
+
+fn general_line_loop(data: bytes, limit: i64, pats: List[bytes], opts: SearchOptions,
+  line_start: i64, line_num: i64, count: i64, hits: Vec[LineHit]) -> SearchResult {
+  if line_start >= limit or reached_limit(count, opts.max_count) {
+    SearchResult(matched: count > 0, count: count, hits: hits)
+  } else {
+    let nl = memchr_to(data, limit, '\n', line_start);
+    let line_end = nl;
+    let next_start = if nl < limit { nl + 1 } else { limit };
+    let raw_match = any_pattern_matches_line(data, pats, opts.ignore_case, opts.word, opts.line_exact, line_start, line_end);
+    let selected = if opts.invert { not raw_match } else { raw_match };
+    if not selected {
+      general_line_loop(data, limit, pats, opts, next_start, line_num + 1, count, hits)
+    } else if opts.quiet {
+      SearchResult(matched: true, count: 1, hits: hits)
+    } else {
+      let next_hits = if opts.count_only { hits }
+        else { hits.push(LineHit(line_number: line_num, start: line_start, end: line_end)) };
+      general_line_loop(data, limit, pats, opts, next_start, line_num + 1, count + 1, next_hits)
+    }
+  }
+}
+
+pub fn search_bytes_range(data: bytes, limit: i64, base_line: i64, opts: SearchOptions) -> SearchResult {
+  let end = if limit < data.len() { limit } else { data.len() };
+  if end <= 0 {
+    SearchResult(matched: false, count: 0, hits: empty_vec())
+  } else {
+    let pats = prepare_patterns(opts.patterns, opts.ignore_case);
+    let use_fast = not opts.invert and not opts.word and not opts.line_exact and match pats {
+      Cons(p, Nil()) => p.len() > 0,
+      Nil() | Cons(_, Cons(..)) => false
+    };
+    if use_fast {
+      match pats {
+        Cons(p, _) => fast_single_loop(data, end, p, opts.ignore_case, opts, 0, 0, base_line, 0, empty_vec()),
+        Nil() => SearchResult(matched: false, count: 0, hits: empty_vec())
+      }
+    } else {
+      general_line_loop(data, end, pats, opts, 0, base_line, 0, empty_vec())
+    }
+  }
+}
+
+pub fn search_bytes(data: bytes, opts: SearchOptions) -> SearchResult {
+  search_bytes_range(data, data.len(), 1, opts)
+}
+test search_bytes_fast_path_finds_matching_lines_with_numbers {
+  let text: bytes = "alpha\nbeta gamma\n0123456789abcdef0123456789abcdef_gamma_end\ndelta\n";
+  let opts = SearchOptions(patterns: ["gamma"], ignore_case: false, invert: false, word: false,
+    line_exact: false, count_only: false, quiet: false, max_count: None(), need_line_numbers: true);
+  let res = search_bytes(text, opts);
+  res.matched == true and res.count == 2
+    and res.hits.to_list() == [LineHit(line_number: 2, start: 6, end: 16), LineHit(line_number: 3, start: 17, end: 59)]
+}
+test search_bytes_handles_invert_word_exact_and_max_count {
+  let text: bytes = "foo\nfoobar\nbar foo\nbaz\n";
+  let word_opts = SearchOptions(patterns: ["foo"], ignore_case: false, invert: false, word: true,
+    line_exact: false, count_only: false, quiet: false, max_count: None(), need_line_numbers: true);
+  let exact_opts = SearchOptions(patterns: ["foo"], ignore_case: false, invert: false, word: false,
+    line_exact: true, count_only: false, quiet: false, max_count: None(), need_line_numbers: true);
+  let inv_opts = SearchOptions(patterns: ["foo"], ignore_case: false, invert: true, word: false,
+    line_exact: false, count_only: true, quiet: false, max_count: Some(value: 1), need_line_numbers: false);
+  search_bytes(text, word_opts).count == 2
+    and search_bytes(text, exact_opts).count == 1
+    and search_bytes(text, inv_opts).count == 1
+}

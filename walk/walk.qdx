@@ -1,0 +1,55 @@
+pub union WalkItem {
+  WalkFile(path: string),
+  WalkError(path: string, message: string)
+}
+
+fn join_path(dir: string, name: string) -> string {
+  if dir == "" or dir == "." { name }
+  else if dir.ends_with("/") { format("{dir}{name}") }
+  else { format("{dir}/{name}") }
+}
+test join_path_avoids_double_slashes {
+  join_path("src", "a.qdx") == "src/a.qdx"
+    and join_path("src/", "a.qdx") == "src/a.qdx"
+    and join_path(".", "a.qdx") == "a.qdx"
+}
+
+fn walk_dir_entries(dir: string, entries: List[string], out: Vec[WalkItem]) -> Vec[WalkItem] using (io) {
+  match entries {
+    Nil() => out,
+    Cons(name, tail) => {
+      let full = join_path(dir, name);
+      let next = if is_directory@std/os(full) { walk_directory(full, out) }
+        else { out.push(WalkFile(path: full)) };
+      walk_dir_entries(dir, tail, next)
+    }
+  }
+}
+
+fn walk_directory(dir: string, out: Vec[WalkItem]) -> Vec[WalkItem] using (io) {
+  match file_names@std/os(dir) {
+    Err(e) => out.push(WalkError(path: dir, message: format("{e}"))),
+    Ok(names) => walk_dir_entries(dir, names.sort(), out)
+  }
+}
+
+fn collect_loop(paths: List[string], recursive: bool, out: Vec[WalkItem]) -> Vec[WalkItem] using (io) {
+  match paths {
+    Nil() => out,
+    Cons(path, tail) => {
+      let next = if path == "-" {
+        out.push(WalkFile(path: path))
+      } else if is_directory@std/os(path) {
+        if recursive { walk_directory(path, out) }
+        else { out.push(WalkError(path: path, message: "Is a directory")) }
+      } else {
+        out.push(WalkFile(path: path))
+      };
+      collect_loop(tail, recursive, next)
+    }
+  }
+}
+
+pub fn collect_targets(paths: List[string], recursive: bool) -> Vec[WalkItem] using (io) {
+  collect_loop(paths, recursive, empty_vec())
+}

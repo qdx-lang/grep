@@ -1,0 +1,371 @@
+const simd_width: i64 = 32
+
+pub const ascii_case_bit: u8 = 32
+
+pub fn ascii_lower_byte(b: u8) -> u8 {
+  if b >= 'A' and b <= 'Z' { b + ascii_case_bit } else { b }
+}
+
+pub fn ascii_upper_byte(b: u8) -> u8 {
+  if b >= 'a' and b <= 'z' { b - ascii_case_bit } else { b }
+}
+
+pub fn is_word_byte(b: u8) -> bool {
+  (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_'
+}
+test is_word_byte_matches_ascii_identifiers {
+  is_word_byte('a') and is_word_byte('Z') and is_word_byte('0') and is_word_byte('_')
+    and not is_word_byte('-') and not is_word_byte(' ')
+}
+
+fn lowest_set_bit(mask: u32) -> i64 {
+  let m1 = if (mask & 0xFFFF) == 0 { mask >> 16 } else { mask };
+  let n1 = if (mask & 0xFFFF) == 0 { 16 } else { 0 };
+  let m2 = if (m1 & 0xFF) == 0 { m1 >> 8 } else { m1 };
+  let n2 = if (m1 & 0xFF) == 0 { n1 + 8 } else { n1 };
+  let m3 = if (m2 & 0xF) == 0 { m2 >> 4 } else { m2 };
+  let n3 = if (m2 & 0xF) == 0 { n2 + 4 } else { n2 };
+  let m4 = if (m3 & 0x3) == 0 { m3 >> 2 } else { m3 };
+  let n4 = if (m3 & 0x3) == 0 { n3 + 2 } else { n3 };
+  if (m4 & 0x1) == 0 { n4 + 1 } else { n4 }
+}
+
+fn highest_set_bit(mask: u32) -> i64 {
+  let m1 = if (mask >> 16) != 0 { mask >> 16 } else { mask };
+  let n1 = if (mask >> 16) != 0 { 16 } else { 0 };
+  let m2 = if (m1 >> 8) != 0 { m1 >> 8 } else { m1 };
+  let n2 = if (m1 >> 8) != 0 { n1 + 8 } else { n1 };
+  let m3 = if (m2 >> 4) != 0 { m2 >> 4 } else { m2 };
+  let n3 = if (m2 >> 4) != 0 { n2 + 4 } else { n2 };
+  let m4 = if (m3 >> 2) != 0 { m3 >> 2 } else { m3 };
+  let n4 = if (m3 >> 2) != 0 { n3 + 2 } else { n3 };
+  if (m4 >> 1) != 0 { n4 + 1 } else { n4 }
+}
+test bit_index_helpers_find_lowest_and_highest_bits {
+  lowest_set_bit(1) == 0 and lowest_set_bit(0x80000000) == 31 and lowest_set_bit(0x00101000) == 12
+    and highest_set_bit(1) == 0 and highest_set_bit(0x80000000) == 31 and highest_set_bit(0x00101000) == 20
+}
+
+fn popcount_u32(x: u32) -> i64 {
+  let v1 = x - ((x >> 1) & 0x55555555);
+  let v2 = (v1 & 0x33333333) + ((v1 >> 2) & 0x33333333);
+  let v3 = (v2 + (v2 >> 4)) & 0x0F0F0F0F;
+  i64((v3 * 0x01010101) >> 24)
+}
+test popcount_u32_counts_all_set_bits {
+  popcount_u32(0) == 0 and popcount_u32(1) == 1 and popcount_u32(0xFFFFFFFF) == 32
+    and popcount_u32(0xA5A500FF) == 16
+}
+
+pub fn memchr_to(haystack: bytes, limit: i64, b: u8, from: i64) -> i64 {
+  let end = if limit < haystack.len() { limit } else { haystack.len() };
+  if from >= end { end }
+  else {
+    let pos = haystack.index_of_byte(b, from);
+    if pos < end { pos } else { end }
+  }
+}
+
+pub fn memchr(haystack: bytes, b: u8, from: i64) -> i64 {
+  if from >= haystack.len() { haystack.len() } else { haystack.index_of_byte(b, from) }
+}
+
+fn memchr2_scalar(haystack: bytes, b1: u8, b2: u8, from: i64) -> i64 {
+  if from >= haystack.len() { haystack.len() }
+  else {
+    let c = haystack.byte_at(from);
+    if c == b1 or c == b2 { from } else { memchr2_scalar(haystack, b1, b2, from + 1) }
+  }
+}
+
+fn memchr2_simd(haystack: bytes, b1: u8, b2: u8, n1: u8x32, n2: u8x32, from: i64) -> i64 {
+  if from + simd_width > haystack.len() { memchr2_scalar(haystack, b1, b2, from) }
+  else {
+    let chunk = haystack.u8x32_le_at(from);
+    let mask = (chunk.cmpeq(n1) | chunk.cmpeq(n2)).movemask();
+    if mask != 0 { from + lowest_set_bit(mask) }
+    else { memchr2_simd(haystack, b1, b2, n1, n2, from + simd_width) }
+  }
+}
+
+pub fn memchr2(haystack: bytes, b1: u8, b2: u8, from: i64) -> i64 {
+  if from >= haystack.len() { haystack.len() }
+  else if from + simd_width > haystack.len() { memchr2_scalar(haystack, b1, b2, from) }
+  else { memchr2_simd(haystack, b1, b2, u8x32_splat(b1), u8x32_splat(b2), from) }
+}
+test memchr2_finds_either_byte_across_simd_boundaries {
+  let buf: bytes = "0123456789abcdef0123456789abcdef012345X789Y";
+  memchr2(buf, 'X', 'Y', 0) == 38
+    and memchr2(buf, 'X', 'Y', 39) == 42
+    and memchr2(buf, 'Q', 'Z', 0) == buf.len()
+}
+
+fn memchr3_scalar(haystack: bytes, b1: u8, b2: u8, b3: u8, from: i64) -> i64 {
+  if from >= haystack.len() { haystack.len() }
+  else {
+    let c = haystack.byte_at(from);
+    if c == b1 or c == b2 or c == b3 { from } else { memchr3_scalar(haystack, b1, b2, b3, from + 1) }
+  }
+}
+
+fn memchr3_simd(haystack: bytes, b1: u8, b2: u8, b3: u8, n1: u8x32, n2: u8x32, n3: u8x32, from: i64) -> i64 {
+  if from + simd_width > haystack.len() { memchr3_scalar(haystack, b1, b2, b3, from) }
+  else {
+    let chunk = haystack.u8x32_le_at(from);
+    let mask = (chunk.cmpeq(n1) | chunk.cmpeq(n2) | chunk.cmpeq(n3)).movemask();
+    if mask != 0 { from + lowest_set_bit(mask) }
+    else { memchr3_simd(haystack, b1, b2, b3, n1, n2, n3, from + simd_width) }
+  }
+}
+
+pub fn memchr3(haystack: bytes, b1: u8, b2: u8, b3: u8, from: i64) -> i64 {
+  if from >= haystack.len() { haystack.len() }
+  else if from + simd_width > haystack.len() { memchr3_scalar(haystack, b1, b2, b3, from) }
+  else { memchr3_simd(haystack, b1, b2, b3, u8x32_splat(b1), u8x32_splat(b2), u8x32_splat(b3), from) }
+}
+test memchr3_finds_any_of_three_bytes {
+  let buf: bytes = "0123456789abcdef0123456789abcdef012345Z789";
+  memchr3(buf, 'X', 'Y', 'Z', 0) == 38 and memchr3(buf, 'X', 'Y', 'Q', 0) == buf.len()
+}
+
+fn memrchr_scalar(haystack: bytes, b: u8, at: i64) -> i64 {
+  if at < 0 { -1 }
+  else if haystack.byte_at(at) == b { at }
+  else { memrchr_scalar(haystack, b, at - 1) }
+}
+
+fn memrchr_simd(haystack: bytes, b: u8, needle: u8x32, end: i64) -> i64 {
+  if end < simd_width { memrchr_scalar(haystack, b, end - 1) }
+  else {
+    let start = end - simd_width;
+    let mask = haystack.u8x32_le_at(start).cmpeq(needle).movemask();
+    if mask != 0 { start + highest_set_bit(mask) }
+    else { memrchr_simd(haystack, b, needle, start) }
+  }
+}
+
+pub fn memrchr(haystack: bytes, b: u8, before: i64) -> i64 {
+  let end = if before > haystack.len() { haystack.len() } else { before };
+  if end <= 0 { -1 }
+  else if end < simd_width { memrchr_scalar(haystack, b, end - 1) }
+  else { memrchr_simd(haystack, b, u8x32_splat(b), end) }
+}
+test memrchr_finds_last_occurrence_before_offset {
+  let buf: bytes = "line1\n0123456789abcdef0123456789abcdef\nline3";
+  memrchr(buf, '\n', buf.len()) == 38
+    and memrchr(buf, '\n', 38) == 5
+    and memrchr(buf, '\n', 5) == -1
+}
+
+fn count_byte_scalar(haystack: bytes, b: u8, at: i64, to: i64, acc: i64) -> i64 {
+  if at >= to { acc }
+  else {
+    let next = if haystack.byte_at(at) == b { acc + 1 } else { acc };
+    count_byte_scalar(haystack, b, at + 1, to, next)
+  }
+}
+
+fn count_byte_simd(haystack: bytes, b: u8, needle: u8x32, at: i64, to: i64, acc: i64) -> i64 {
+  if at + simd_width > to { count_byte_scalar(haystack, b, at, to, acc) }
+  else {
+    let mask = haystack.u8x32_le_at(at).cmpeq(needle).movemask();
+    count_byte_simd(haystack, b, needle, at + simd_width, to, acc + popcount_u32(mask))
+  }
+}
+
+pub fn count_byte(haystack: bytes, b: u8, from: i64, to: i64) -> i64 {
+  let end = if to > haystack.len() { haystack.len() } else { to };
+  if from >= end { 0 }
+  else if from + simd_width > end { count_byte_scalar(haystack, b, from, end, 0) }
+  else { count_byte_simd(haystack, b, u8x32_splat(b), from, end, 0) }
+}
+test count_byte_counts_newlines_across_simd_chunks {
+  let buf: bytes = "a\nb\ncdefghijklmnopqrstuvwxyz012345\n6789\n";
+  count_byte(buf, '\n', 0, buf.len()) == 4 and count_byte(buf, '\n', 2, 36) == 2
+}
+
+pub fn has_zero_byte(haystack: bytes, limit: i64) -> bool {
+  let check_len = if limit < haystack.len() { limit } else { haystack.len() };
+  if check_len <= 0 { false }
+  else {
+    let pos = haystack.index_of_byte(0, 0);
+    pos < check_len
+  }
+}
+test has_zero_byte_detects_nul_within_prefix {
+  let bin: bytes = "abc\x00def";
+  let txt: bytes = "plain ascii text\n";
+  has_zero_byte(bin, 8192) and not has_zero_byte(bin, 3) and not has_zero_byte(txt, 8192)
+}
+
+fn verify_mask_exact(haystack: bytes, needle: bytes, base: i64, mask: u32) -> i64 {
+  if mask == 0 { -1 }
+  else {
+    let bit = lowest_set_bit(mask);
+    let pos = base + bit;
+    if haystack.starts_at(needle, pos) { pos }
+    else { verify_mask_exact(haystack, needle, base, mask & (mask - 1)) }
+  }
+}
+
+fn memmem_scalar(haystack: bytes, needle: bytes, first: u8, from: i64, last_start: i64) -> i64 {
+  if from > last_start { haystack.len() }
+  else {
+    let pos = haystack.index_of_byte(first, from);
+    if pos > last_start { haystack.len() }
+    else if haystack.starts_at(needle, pos) { pos }
+    else { memmem_scalar(haystack, needle, first, pos + 1, last_start) }
+  }
+}
+
+fn memmem_simd(haystack: bytes, needle: bytes, first: u8, last_off: i64,
+  v_first: u8x32, v_last: u8x32, at: i64, simd_limit: i64, last_start: i64) -> i64 {
+  if at > simd_limit { memmem_scalar(haystack, needle, first, at, last_start) }
+  else {
+    let m0 = haystack.u8x32_le_at(at).cmpeq(v_first);
+    let m1 = haystack.u8x32_le_at(at + last_off).cmpeq(v_last);
+    let mask = (m0 & m1).movemask();
+    if mask != 0 {
+      let found = verify_mask_exact(haystack, needle, at, mask);
+      if found >= 0 { found }
+      else { memmem_simd(haystack, needle, first, last_off, v_first, v_last, at + simd_width, simd_limit, last_start) }
+    } else {
+      memmem_simd(haystack, needle, first, last_off, v_first, v_last, at + simd_width, simd_limit, last_start)
+    }
+  }
+}
+
+pub fn memmem_to(haystack: bytes, limit: i64, needle: bytes, from: i64) -> i64 {
+  let nlen = needle.len();
+  let hlen = if limit < haystack.len() { limit } else { haystack.len() };
+  if nlen == 0 { if from <= hlen { from } else { hlen } }
+  else if from + nlen > hlen { hlen }
+  else if nlen == 1 { memchr_to(haystack, hlen, needle.byte_at(0), from) }
+  else {
+    let first = needle.byte_at(0);
+    let last_off = nlen - 1;
+    let last = needle.byte_at(last_off);
+    let last_start = hlen - nlen;
+    let simd_limit = hlen - last_off - simd_width;
+    let found = if from > simd_limit { memmem_scalar(haystack, needle, first, from, last_start) }
+      else {
+        memmem_simd(haystack, needle, first, last_off, u8x32_splat(first), u8x32_splat(last),
+          from, simd_limit, last_start)
+      };
+    if found <= last_start { found } else { hlen }
+  }
+}
+
+pub fn memmem(haystack: bytes, needle: bytes, from: i64) -> i64 {
+  memmem_to(haystack, haystack.len(), needle, from)
+}
+test memmem_finds_substrings_across_simd_and_scalar_tails {
+  let buf: bytes = "0123456789abcdef0123456789abcdef_hello_world_0123456789_tail";
+  memmem(buf, "hello_world", 0) == 33
+    and memmem(buf, "tail", 0) == 56
+    and memmem(buf, "0123", 1) == 16
+    and memmem(buf, "missing", 0) == buf.len()
+    and memmem(buf, "", 5) == 5
+}
+
+pub fn bytes_equal_icase_at(haystack: bytes, needle_lower: bytes, at: i64, idx: i64) -> bool {
+  if idx >= needle_lower.len() { true }
+  else if ascii_lower_byte(haystack.byte_at(at + idx)) != needle_lower.byte_at(idx) { false }
+  else { bytes_equal_icase_at(haystack, needle_lower, at, idx + 1) }
+}
+
+fn verify_mask_icase(haystack: bytes, needle_lower: bytes, base: i64, mask: u32) -> i64 {
+  if mask == 0 { -1 }
+  else {
+    let bit = lowest_set_bit(mask);
+    let pos = base + bit;
+    if bytes_equal_icase_at(haystack, needle_lower, pos, 0) { pos }
+    else { verify_mask_icase(haystack, needle_lower, base, mask & (mask - 1)) }
+  }
+}
+
+fn memmem_icase_scalar(haystack: bytes, needle_lower: bytes, f_lo: u8, f_hi: u8, from: i64, last_start: i64) -> i64 {
+  if from > last_start { haystack.len() }
+  else {
+    let pos = if f_lo == f_hi { haystack.index_of_byte(f_lo, from) } else { memchr2(haystack, f_lo, f_hi, from) };
+    if pos > last_start { haystack.len() }
+    else if bytes_equal_icase_at(haystack, needle_lower, pos, 1) { pos }
+    else { memmem_icase_scalar(haystack, needle_lower, f_lo, f_hi, pos + 1, last_start) }
+  }
+}
+
+fn memmem_icase_simd(haystack: bytes, needle_lower: bytes, f_lo: u8, f_hi: u8, last_off: i64,
+  vf_lo: u8x32, vf_hi: u8x32, vl_lo: u8x32, vl_hi: u8x32,
+  at: i64, simd_limit: i64, last_start: i64) -> i64 {
+  if at > simd_limit { memmem_icase_scalar(haystack, needle_lower, f_lo, f_hi, at, last_start) }
+  else {
+    let c0 = haystack.u8x32_le_at(at);
+    let c1 = haystack.u8x32_le_at(at + last_off);
+    let m0 = c0.cmpeq(vf_lo) | c0.cmpeq(vf_hi);
+    let m1 = c1.cmpeq(vl_lo) | c1.cmpeq(vl_hi);
+    let mask = (m0 & m1).movemask();
+    if mask != 0 {
+      let found = verify_mask_icase(haystack, needle_lower, at, mask);
+      if found >= 0 { found }
+      else {
+        memmem_icase_simd(haystack, needle_lower, f_lo, f_hi, last_off,
+          vf_lo, vf_hi, vl_lo, vl_hi, at + simd_width, simd_limit, last_start)
+      }
+    } else {
+      memmem_icase_simd(haystack, needle_lower, f_lo, f_hi, last_off,
+        vf_lo, vf_hi, vl_lo, vl_hi, at + simd_width, simd_limit, last_start)
+    }
+  }
+}
+
+pub fn to_lower_bytes(data: bytes) -> bytes {
+  let out = raw_alloc(data.len());
+  fill_lower_bytes(data, 0, raw_addr(out));
+  out
+}
+
+fn fill_lower_bytes(data: bytes, at: i64, dst: pointer) -> i64 {
+  if at >= data.len() { 0 }
+  else {
+    raw_poke(dst, i64(ascii_lower_byte(data.byte_at(at))));
+    fill_lower_bytes(data, at + 1, raw_offset(dst, 1))
+  }
+}
+
+pub fn memmem_icase_to(haystack: bytes, limit: i64, needle_lower: bytes, from: i64) -> i64 {
+  let nlen = needle_lower.len();
+  let hlen = if limit < haystack.len() { limit } else { haystack.len() };
+  if nlen == 0 { if from <= hlen { from } else { hlen } }
+  else if from + nlen > hlen { hlen }
+  else {
+    let f_lo = needle_lower.byte_at(0);
+    let f_hi = ascii_upper_byte(f_lo);
+    if nlen == 1 {
+      let found = if f_lo == f_hi { memchr_to(haystack, hlen, f_lo, from) } else { memchr2(haystack, f_lo, f_hi, from) };
+      if found < hlen { found } else { hlen }
+    } else {
+      let last_off = nlen - 1;
+      let l_lo = needle_lower.byte_at(last_off);
+      let l_hi = ascii_upper_byte(l_lo);
+      let last_start = hlen - nlen;
+      let simd_limit = hlen - last_off - simd_width;
+      let found = if from > simd_limit { memmem_icase_scalar(haystack, needle_lower, f_lo, f_hi, from, last_start) }
+        else {
+          memmem_icase_simd(haystack, needle_lower, f_lo, f_hi, last_off,
+            u8x32_splat(f_lo), u8x32_splat(f_hi), u8x32_splat(l_lo), u8x32_splat(l_hi),
+            from, simd_limit, last_start)
+        };
+      if found <= last_start { found } else { hlen }
+    }
+  }
+}
+
+pub fn memmem_icase(haystack: bytes, needle_lower: bytes, from: i64) -> i64 {
+  memmem_icase_to(haystack, haystack.len(), needle_lower, from)
+}
+test memmem_icase_matches_mixed_case_across_simd {
+  let buf: bytes = "0123456789abcdef0123456789abcdef_HeLLo_WoRLd_tail";
+  memmem_icase(buf, to_lower_bytes("hello_world"), 0) == 33
+    and memmem_icase(buf, to_lower_bytes("TAIL"), 0) == 45
+    and memmem_icase(buf, to_lower_bytes("nope"), 0) == buf.len()
+}

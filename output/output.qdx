@@ -1,0 +1,28 @@
+fn emit_hits_loop(data: bytes, hits: Vec[LineHit@search], idx: i64,
+  prefix: string, show_line_num: bool, out: Vec[bytes]) -> Vec[bytes] {
+  if idx >= hits.len() { out }
+  else {
+    let h = hits.at(idx);
+    let head = if show_line_num { format("{prefix}{}:", h.line_number).to_bytes() }
+      else { prefix.to_bytes() };
+    let line = data.slice(h.start, h.end);
+    let next = out.push(head).push(line).push("\n");
+    emit_hits_loop(data, hits, idx + 1, prefix, show_line_num, next)
+  }
+}
+
+pub fn format_hits(data: bytes, hits: Vec[LineHit@search], filename: string,
+  show_filename: bool, show_line_num: bool) -> bytes {
+  let prefix = if show_filename { format("{filename}:") } else { "" };
+  emit_hits_loop(data, hits, 0, prefix, show_line_num, empty_vec()).to_list().join("")
+}
+test format_hits_formats_lines_with_optional_filename_and_number {
+  let data: bytes = "one\ntwo\nthree\n";
+  let hits = empty_vec().push(LineHit@search(line_number: 2, start: 4, end: 7));
+  format_hits(data, hits, "a.txt", false, false) == "two\n"
+    and format_hits(data, hits, "a.txt", true, true) == "a.txt:2:two\n"
+}
+
+pub fn format_count(count: i64, filename: string, show_filename: bool) -> string {
+  if show_filename { format("{filename}:{count}\n") } else { format("{count}\n") }
+}

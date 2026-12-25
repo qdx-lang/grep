@@ -1,0 +1,290 @@
+#[derive(Equal, Show, Report)]
+pub union BinaryMode {
+  BinBinary(),
+  BinWithoutMatch(),
+  BinText()
+}
+
+#[derive(Equal, Show, Report)]
+pub union FilenameMode {
+  FileAuto(),
+  FileAlways(),
+  FileNever()
+}
+
+pub record GrepOptions {
+  fixed_strings: bool,
+  ignore_case: bool,
+  smart_case: bool,
+  invert: bool,
+  word: bool,
+  line_exact: bool,
+  line_number: bool,
+  filename_mode: FilenameMode,
+  count_only: bool,
+  files_with_matches: bool,
+  files_without_match: bool,
+  quiet: bool,
+  no_messages: bool,
+  recursive: bool,
+  max_count: Option[i64],
+  binary_mode: BinaryMode,
+  patterns: List[string],
+  pattern_files: List[string],
+  paths: List[string]
+}
+
+pub union ParsedArgs {
+  RunGrep(opts: GrepOptions),
+  ShowHelp(),
+  ShowVersion(),
+  ArgError(message: string)
+}
+
+pub fn default_options() -> GrepOptions {
+  GrepOptions(
+    fixed_strings: false,
+    ignore_case: false,
+    smart_case: false,
+    invert: false,
+    word: false,
+    line_exact: false,
+    line_number: false,
+    filename_mode: FileAuto(),
+    count_only: false,
+    files_with_matches: false,
+    files_without_match: false,
+    quiet: false,
+    no_messages: false,
+    recursive: false,
+    max_count: None(),
+    binary_mode: BinBinary(),
+    patterns: [],
+    pattern_files: [],
+    paths: []
+  )
+}
+
+fn parse_nonneg_int(flag: string, text: string) -> Result[i64, string] {
+  match text.parse() {
+    Ok(n) => if n < 0 { Err(error: format("invalid count for {flag}: {text}")) } else { Ok(value: n) },
+    Err(_) => Err(error: format("invalid count for {flag}: {text}"))
+  }
+}
+
+fn parse_binary_mode(value: string) -> Result[BinaryMode, string] {
+  if value == "binary" { Ok(value: BinBinary()) }
+  else if value == "without-match" { Ok(value: BinWithoutMatch()) }
+  else if value == "text" { Ok(value: BinText()) }
+  else { Err(error: format("unknown binary-files type '{value}'")) }
+}
+
+fn take_value(rest: List[string], flag: string) -> Result[(string, List[string]), string] {
+  match rest {
+    Nil() => Err(error: format("option '{flag}' requires an argument")),
+    Cons(val, tail) => Ok(value: (val, tail))
+  }
+}
+
+fn finalize_options(opts: GrepOptions, pos: List[string]) -> ParsedArgs {
+  let ordered_pos = pos.reverse();
+  let has_explicit = opts.patterns.len() > 0 or opts.pattern_files.len() > 0;
+  let mut out = opts;
+  out.patterns = opts.patterns.reverse();
+  out.pattern_files = opts.pattern_files.reverse();
+  if has_explicit {
+    out.paths = ordered_pos;
+    RunGrep(opts: out)
+  } else {
+    match ordered_pos {
+      Nil() => ArgError(message: "missing search pattern"),
+      Cons(pat, rest_paths) => {
+        out.patterns = [pat];
+        out.paths = rest_paths;
+        RunGrep(opts: out)
+      }
+    }
+  }
+}
+
+fn parse_short_cluster(cluster: string, idx: i64, rest: List[string], opts: GrepOptions, pos: List[string]) -> ParsedArgs {
+  if idx >= cluster.len() { parse_loop(rest, opts, pos) }
+  else {
+    let ch = cluster.byte_at(idx);
+    let ch_text = cluster.slice(idx, idx + 1);
+    let tail_text = cluster.slice(idx + 1, cluster.len());
+    let mut next = opts;
+    if ch == 'F' { next.fixed_strings = true; parse_short_cluster(cluster, idx + 1, rest, next, pos) }
+    else if ch == 'E' { next.fixed_strings = false; parse_short_cluster(cluster, idx + 1, rest, next, pos) }
+    else if ch == 'i' { next.ignore_case = true; parse_short_cluster(cluster, idx + 1, rest, next, pos) }
+    else if ch == 'S' { next.smart_case = true; parse_short_cluster(cluster, idx + 1, rest, next, pos) }
+    else if ch == 'v' { next.invert = true; parse_short_cluster(cluster, idx + 1, rest, next, pos) }
+    else if ch == 'w' { next.word = true; parse_short_cluster(cluster, idx + 1, rest, next, pos) }
+    else if ch == 'x' { next.line_exact = true; parse_short_cluster(cluster, idx + 1, rest, next, pos) }
+    else if ch == 'n' { next.line_number = true; parse_short_cluster(cluster, idx + 1, rest, next, pos) }
+    else if ch == 'H' { next.filename_mode = FileAlways(); parse_short_cluster(cluster, idx + 1, rest, next, pos) }
+    else if ch == 'h' { next.filename_mode = FileNever(); parse_short_cluster(cluster, idx + 1, rest, next, pos) }
+    else if ch == 'c' { next.count_only = true; parse_short_cluster(cluster, idx + 1, rest, next, pos) }
+    else if ch == 'l' { next.files_with_matches = true; parse_short_cluster(cluster, idx + 1, rest, next, pos) }
+    else if ch == 'L' { next.files_without_match = true; parse_short_cluster(cluster, idx + 1, rest, next, pos) }
+    else if ch == 'q' { next.quiet = true; parse_short_cluster(cluster, idx + 1, rest, next, pos) }
+    else if ch == 's' { next.no_messages = true; parse_short_cluster(cluster, idx + 1, rest, next, pos) }
+    else if ch == 'r' or ch == 'R' { next.recursive = true; parse_short_cluster(cluster, idx + 1, rest, next, pos) }
+    else if ch == 'a' { next.binary_mode = BinText(); parse_short_cluster(cluster, idx + 1, rest, next, pos) }
+    else if ch == 'I' { next.binary_mode = BinWithoutMatch(); parse_short_cluster(cluster, idx + 1, rest, next, pos) }
+    else if ch == 'V' { ShowVersion() }
+    else if ch == 'e' {
+      let got = if tail_text.len() > 0 { Ok(value: (tail_text, rest)) } else { take_value(rest, "-e") };
+      match got {
+        Err(msg) => ArgError(message: msg),
+        Ok(p) => { let (val, after) = p; next.patterns = Cons(head: val, tail: next.patterns); parse_loop(after, next, pos) }
+      }
+    } else if ch == 'f' {
+      let got = if tail_text.len() > 0 { Ok(value: (tail_text, rest)) } else { take_value(rest, "-f") };
+      match got {
+        Err(msg) => ArgError(message: msg),
+        Ok(p) => { let (val, after) = p; next.pattern_files = Cons(head: val, tail: next.pattern_files); parse_loop(after, next, pos) }
+      }
+    } else if ch == 'm' {
+      let got = if tail_text.len() > 0 { Ok(value: (tail_text, rest)) } else { take_value(rest, "-m") };
+      match got {
+        Err(msg) => ArgError(message: msg),
+        Ok(p) => {
+          let (val, after) = p;
+          match parse_nonneg_int("-m", val) {
+            Err(msg) => ArgError(message: msg),
+            Ok(n) => { next.max_count = Some(value: n); parse_loop(after, next, pos) }
+          }
+        }
+      }
+    } else {
+      ArgError(message: format("invalid option -- '{ch_text}'"))
+    }
+  }
+}
+
+fn push_all(items: List[string], pos: List[string]) -> List[string] {
+  match items {
+    Nil() => pos,
+    Cons(head, tail) => push_all(tail, Cons(head: head, tail: pos))
+  }
+}
+
+fn parse_loop(args: List[string], opts: GrepOptions, pos: List[string]) -> ParsedArgs {
+  match args {
+    Nil() => finalize_options(opts, pos),
+    Cons(head, tail) => {
+      let mut next = opts;
+      if head == "--" { finalize_options(opts, push_all(tail, pos)) }
+      else if head == "--help" { ShowHelp() }
+      else if head == "--version" { ShowVersion() }
+      else if head == "--fixed-strings" { next.fixed_strings = true; parse_loop(tail, next, pos) }
+      else if head == "--extended-regexp" { next.fixed_strings = false; parse_loop(tail, next, pos) }
+      else if head == "--ignore-case" { next.ignore_case = true; parse_loop(tail, next, pos) }
+      else if head == "--smart-case" { next.smart_case = true; parse_loop(tail, next, pos) }
+      else if head == "--invert-match" { next.invert = true; parse_loop(tail, next, pos) }
+      else if head == "--word-regexp" { next.word = true; parse_loop(tail, next, pos) }
+      else if head == "--line-regexp" { next.line_exact = true; parse_loop(tail, next, pos) }
+      else if head == "--line-number" { next.line_number = true; parse_loop(tail, next, pos) }
+      else if head == "--with-filename" { next.filename_mode = FileAlways(); parse_loop(tail, next, pos) }
+      else if head == "--no-filename" { next.filename_mode = FileNever(); parse_loop(tail, next, pos) }
+      else if head == "--count" { next.count_only = true; parse_loop(tail, next, pos) }
+      else if head == "--files-with-matches" { next.files_with_matches = true; parse_loop(tail, next, pos) }
+      else if head == "--files-without-match" { next.files_without_match = true; parse_loop(tail, next, pos) }
+      else if head == "--quiet" or head == "--silent" { next.quiet = true; parse_loop(tail, next, pos) }
+      else if head == "--no-messages" { next.no_messages = true; parse_loop(tail, next, pos) }
+      else if head == "--recursive" or head == "--dereference-recursive" { next.recursive = true; parse_loop(tail, next, pos) }
+      else if head == "--text" { next.binary_mode = BinText(); parse_loop(tail, next, pos) }
+      else if head == "--regexp" {
+        match take_value(tail, "--regexp") {
+          Err(msg) => ArgError(message: msg),
+          Ok(p) => { let (val, after) = p; next.patterns = Cons(head: val, tail: next.patterns); parse_loop(after, next, pos) }
+        }
+      } else if head.starts_with("--regexp=") {
+        next.patterns = Cons(head: head.slice(9, head.len()), tail: next.patterns);
+        parse_loop(tail, next, pos)
+      } else if head == "--file" {
+        match take_value(tail, "--file") {
+          Err(msg) => ArgError(message: msg),
+          Ok(p) => { let (val, after) = p; next.pattern_files = Cons(head: val, tail: next.pattern_files); parse_loop(after, next, pos) }
+        }
+      } else if head.starts_with("--file=") {
+        next.pattern_files = Cons(head: head.slice(7, head.len()), tail: next.pattern_files);
+        parse_loop(tail, next, pos)
+      } else if head == "--max-count" {
+        match take_value(tail, "--max-count") {
+          Err(msg) => ArgError(message: msg),
+          Ok(p) => {
+            let (val, after) = p;
+            match parse_nonneg_int("--max-count", val) {
+              Err(msg) => ArgError(message: msg),
+              Ok(n) => { next.max_count = Some(value: n); parse_loop(after, next, pos) }
+            }
+          }
+        }
+      } else if head.starts_with("--max-count=") {
+        match parse_nonneg_int("--max-count", head.slice(12, head.len())) {
+          Err(msg) => ArgError(message: msg),
+          Ok(n) => { next.max_count = Some(value: n); parse_loop(tail, next, pos) }
+        }
+      } else if head.starts_with("--binary-files=") {
+        match parse_binary_mode(head.slice(15, head.len())) {
+          Err(msg) => ArgError(message: msg),
+          Ok(mode) => { next.binary_mode = mode; parse_loop(tail, next, pos) }
+        }
+      } else if head.starts_with("--") {
+        ArgError(message: format("unrecognized option '{head}'"))
+      } else if head.len() > 1 and head.byte_at(0) == '-' {
+        parse_short_cluster(head, 1, tail, next, pos)
+      } else {
+        parse_loop(tail, opts, Cons(head: head, tail: pos))
+      }
+    }
+  }
+}
+
+pub fn parse_args(args: List[string]) -> ParsedArgs {
+  parse_loop(args, default_options(), [])
+}
+test parse_args_handles_short_clusters_long_flags_and_positionals {
+  let ok1 = match parse_args(["-rnFi", "-m5", "needle", "src", "tests"]) {
+    RunGrep(o) => o.recursive and o.line_number and o.fixed_strings and o.ignore_case
+      and o.max_count == Some(value: 5) and o.patterns == ["needle"] and o.paths == ["src", "tests"],
+    ShowHelp() | ShowVersion() | ArgError(_) => false
+  };
+  let ok2 = match parse_args(["-e", "a", "-e", "b", "file.txt"]) {
+    RunGrep(o) => o.patterns == ["a", "b"] and o.paths == ["file.txt"],
+    ShowHelp() | ShowVersion() | ArgError(_) => false
+  };
+  ok1 == true and ok2 == true
+}
+
+pub fn help_text() -> string {
+  "Usage: grep [OPTIONS]... PATTERNS [FILE]...\n\n"
+    ++ "Search for PATTERNS in each FILE (or standard input).\n\n"
+    ++ "Options:\n"
+    ++ "  -F, --fixed-strings       interpret PATTERNS as fixed strings\n"
+    ++ "  -E, --extended-regexp     interpret PATTERNS as extended regular expressions\n"
+    ++ "  -e, --regexp=PATTERNS     use PATTERNS for matching (repeatable)\n"
+    ++ "  -f, --file=FILE           take PATTERNS from FILE, one per line\n"
+    ++ "  -i, --ignore-case         ignore case distinctions\n"
+    ++ "  -S, --smart-case          ignore case if pattern is all lowercase\n"
+    ++ "  -v, --invert-match        select non-matching lines\n"
+    ++ "  -w, --word-regexp         match only whole words\n"
+    ++ "  -x, --line-regexp         match only whole lines\n"
+    ++ "  -n, --line-number         print line number with output lines\n"
+    ++ "  -H, --with-filename       print file name with output lines\n"
+    ++ "  -h, --no-filename         suppress file name prefix on output\n"
+    ++ "  -c, --count               print only a count of selected lines per FILE\n"
+    ++ "  -l, --files-with-matches  print only names of FILEs with selected lines\n"
+    ++ "  -L, --files-without-match print only names of FILEs with no selected lines\n"
+    ++ "  -q, --quiet, --silent     suppress all normal output\n"
+    ++ "  -s, --no-messages         suppress error messages\n"
+    ++ "  -m, --max-count=NUM       stop after NUM selected lines\n"
+    ++ "  -r, -R, --recursive       search directories recursively\n"
+    ++ "  -a, --text                treat binary files as text\n"
+    ++ "  -I                        skip binary files\n"
+    ++ "      --binary-files=TYPE   binary, without-match, or text\n"
+    ++ "      --help                display this help and exit\n"
+    ++ "  -V, --version             display version information and exit\n"
+}
