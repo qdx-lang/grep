@@ -285,8 +285,8 @@ test dfa_matches_anchored_and_unanchored_patterns {
   let s2: bytes = "pub fn my_func(x: i64)";
   let s3: bytes = "prefix BAR42";
   let s4: bytes = "prefix BAR42 extra";
-  dfa_is_match(d1, s1, 0, s1.len()) == true
+  dfa_is_match(d1, s1, 0, s1.len())
     and dfa_is_match(d1, s2, 0, s2.len()) == false
-    and dfa_is_match(d2, s3, 0, s3.len()) == true
+    and dfa_is_match(d2, s3, 0, s3.len())
     and dfa_is_match(d2, s4, 0, s4.len()) == false
 }

@@ -281,7 +281,7 @@ fn parse_loop(args: List[string], opts: GrepOptions, pos: List[string]) -> Parse
           }
         }
       } else if head.starts_with("--max-depth=") {
-        match parse_nonneg_int("--max-depth", head.slice(12, head.len())) {
+        match parse_nonneg_int("--max-depth", head.strip_prefix("--max-depth=").unwrap()) {
           Err(msg) => ArgError(message: msg),
           Ok(n) => { next.max_depth = Some(value: n); parse_loop(tail, next, pos) }
         }
@@ -291,7 +291,7 @@ fn parse_loop(args: List[string], opts: GrepOptions, pos: List[string]) -> Parse
           Ok(p) => { let (val, after) = p; next.includes = Cons(head: val, tail: next.includes); parse_loop(after, next, pos) }
         }
       } else if head.starts_with("--include=") {
-        next.includes = Cons(head: head.slice(10, head.len()), tail: next.includes);
+        next.includes = Cons(head: head.strip_prefix("--include=").unwrap(), tail: next.includes);
         parse_loop(tail, next, pos)
       } else if head == "--exclude" {
         match take_value(tail, "--exclude") {
@@ -299,7 +299,7 @@ fn parse_loop(args: List[string], opts: GrepOptions, pos: List[string]) -> Parse
           Ok(p) => { let (val, after) = p; next.excludes = Cons(head: val, tail: next.excludes); parse_loop(after, next, pos) }
         }
       } else if head.starts_with("--exclude=") {
-        next.excludes = Cons(head: head.slice(10, head.len()), tail: next.excludes);
+        next.excludes = Cons(head: head.strip_prefix("--exclude=").unwrap(), tail: next.excludes);
         parse_loop(tail, next, pos)
       } else if head == "--exclude-dir" {
         match take_value(tail, "--exclude-dir") {
@@ -307,7 +307,7 @@ fn parse_loop(args: List[string], opts: GrepOptions, pos: List[string]) -> Parse
           Ok(p) => { let (val, after) = p; next.exclude_dirs = Cons(head: val, tail: next.exclude_dirs); parse_loop(after, next, pos) }
         }
       } else if head.starts_with("--exclude-dir=") {
-        next.exclude_dirs = Cons(head: head.slice(14, head.len()), tail: next.exclude_dirs);
+        next.exclude_dirs = Cons(head: head.strip_prefix("--exclude-dir=").unwrap(), tail: next.exclude_dirs);
         parse_loop(tail, next, pos)
       }
       else if head == "--regexp" {
@@ -316,7 +316,7 @@ fn parse_loop(args: List[string], opts: GrepOptions, pos: List[string]) -> Parse
           Ok(p) => { let (val, after) = p; next.patterns = Cons(head: val, tail: next.patterns); parse_loop(after, next, pos) }
         }
       } else if head.starts_with("--regexp=") {
-        next.patterns = Cons(head: head.slice(9, head.len()), tail: next.patterns);
+        next.patterns = Cons(head: head.strip_prefix("--regexp=").unwrap(), tail: next.patterns);
         parse_loop(tail, next, pos)
       } else if head == "--file" {
         match take_value(tail, "--file") {
@@ -324,7 +324,7 @@ fn parse_loop(args: List[string], opts: GrepOptions, pos: List[string]) -> Parse
           Ok(p) => { let (val, after) = p; next.pattern_files = Cons(head: val, tail: next.pattern_files); parse_loop(after, next, pos) }
         }
       } else if head.starts_with("--file=") {
-        next.pattern_files = Cons(head: head.slice(7, head.len()), tail: next.pattern_files);
+        next.pattern_files = Cons(head: head.strip_prefix("--file=").unwrap(), tail: next.pattern_files);
         parse_loop(tail, next, pos)
       } else if head == "--max-count" {
         match take_value(tail, "--max-count") {
@@ -338,7 +338,7 @@ fn parse_loop(args: List[string], opts: GrepOptions, pos: List[string]) -> Parse
           }
         }
       } else if head.starts_with("--max-count=") {
-        match parse_nonneg_int("--max-count", head.slice(12, head.len())) {
+        match parse_nonneg_int("--max-count", head.strip_prefix("--max-count=").unwrap()) {
           Err(msg) => ArgError(message: msg),
           Ok(n) => { next.max_count = Some(value: n); parse_loop(tail, next, pos) }
         }
@@ -363,7 +363,7 @@ fn parse_loop(args: List[string], opts: GrepOptions, pos: List[string]) -> Parse
           }
         }
       } else if head.starts_with("--after-context=") {
-        match parse_nonneg_int("--after-context", head.slice(16, head.len())) {
+        match parse_nonneg_int("--after-context", head.strip_prefix("--after-context=").unwrap()) {
           Err(msg) => ArgError(message: msg),
           Ok(n) => { next.after_context = n; parse_loop(tail, next, pos) }
         }
@@ -379,7 +379,7 @@ fn parse_loop(args: List[string], opts: GrepOptions, pos: List[string]) -> Parse
           }
         }
       } else if head.starts_with("--before-context=") {
-        match parse_nonneg_int("--before-context", head.slice(17, head.len())) {
+        match parse_nonneg_int("--before-context", head.strip_prefix("--before-context=").unwrap()) {
           Err(msg) => ArgError(message: msg),
           Ok(n) => { next.before_context = n; parse_loop(tail, next, pos) }
         }
@@ -395,12 +395,12 @@ fn parse_loop(args: List[string], opts: GrepOptions, pos: List[string]) -> Parse
           }
         }
       } else if head.starts_with("--context=") {
-        match parse_nonneg_int("--context", head.slice(10, head.len())) {
+        match parse_nonneg_int("--context", head.strip_prefix("--context=").unwrap()) {
           Err(msg) => ArgError(message: msg),
           Ok(n) => { next.before_context = n; next.after_context = n; parse_loop(tail, next, pos) }
         }
       } else if head.starts_with("--binary-files=") {
-        match parse_binary_mode(head.slice(15, head.len())) {
+        match parse_binary_mode(head.strip_prefix("--binary-files=").unwrap()) {
           Err(msg) => ArgError(message: msg),
           Ok(mode) => { next.binary_mode = Some(value: mode); parse_loop(tail, next, pos) }
         }
@@ -428,7 +428,7 @@ test parse_args_handles_short_clusters_long_flags_and_positionals {
     RunGrep(o) => o.patterns == ["a", "b"] and o.paths == ["file.txt"],
     ShowHelp() | ShowVersion() | ArgError(_) => false
   };
-  ok1 == true and ok2 == true
+  ok1 and ok2
 }
 
 pub fn help_text() -> string {

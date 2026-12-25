@@ -8,11 +8,6 @@ record RunState {
   stopped_early: bool
 }
 
-fn collect_args(idx: i64, count: i64, acc: List[string]) -> List[string] using (arguments) {
-  if idx >= count { acc.reverse() }
-  else { collect_args(idx + 1, count, Cons(head: arg@std/os(idx), tail: acc)) }
-}
-
 fn has_uppercase_ascii(text: string, idx: i64) -> bool {
   if idx >= text.len() { false }
   else {
@@ -130,7 +125,8 @@ fn run_grep(opts: GrepOptions@cli) -> i64 using (io) {
           );
           let use_color = match opts.color_mode {
             ColorAlways() => true,
-            ColorAuto() | ColorNever() => false
+            ColorAuto() => stdout_is_terminal@std/os(),
+            ColorNever() => false
           };
           let input_paths = if opts.paths.len() == 0 {
             if opts.recursive { ["."] } else { ["-"] }
@@ -164,7 +160,7 @@ fn run_grep(opts: GrepOptions@cli) -> i64 using (io) {
 }
 
 fn main() -> i64 {
-  let args = collect_args(1, arg_count@std/os(), []);
+  let args = args@std/os().to_list();
   match parse_args@cli(args) {
     ShowHelp() => { print_part("{}", help_text@cli()); 0 },
     ShowVersion() => { print("{grep_version}"); 0 },

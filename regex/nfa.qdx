@@ -229,7 +229,7 @@ pub fn is_match_slice(re: CompiledRegex, data: bytes, line_start: i64, line_end:
 test nfa_stays_linear_on_pathological_pattern {
   let evil = compile_regex("a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaa", false, false, false).unwrap();
   let input: bytes = "aaaaaaaaaaaaaaaaaaaa";
-  is_match_slice(evil, input, 0, input.len()) == true
+  is_match_slice(evil, input, 0, input.len())
 }
 
 record Thread {
@@ -350,9 +350,9 @@ test nfa_matches_anchors_classes_quantifiers_and_word_boundaries {
   let s2: bytes = "pub fn my_func(x: i64)";
   let s3: bytes = "prefix BAR42 suffix";
   let s4: bytes = "concatenate cat dog";
-  is_match_slice(re1, s1, 0, s1.len()) == true
+  is_match_slice(re1, s1, 0, s1.len())
     and is_match_slice(re1, s2, 0, s2.len()) == false
-    and is_match_slice(re2, s3, 0, s3.len()) == true
-    and is_match_slice(re3, s4, 0, s4.len()) == true
+    and is_match_slice(re2, s3, 0, s3.len())
+    and is_match_slice(re3, s4, 0, s4.len())
     and find_all_spans(re3, s4, 0, s4.len()).to_list() == [Span(start: 12, end: 15)]
 }

@@ -354,7 +354,7 @@ test search_bytes_fast_path_finds_matching_lines_with_numbers {
     line_exact: false, only_matching: false, count_only: false, quiet: false, max_count: None(),
     before_context: 0, after_context: 0, need_line_numbers: true);
   let res = search_bytes(text, opts);
-  res.matched == true and res.count == 2
+  res.matched and res.count == 2
     and res.hits.to_list() == [
       LineHit(line_number: 2, start: 6, end: 16, is_context: false, group_break: false),
       LineHit(line_number: 3, start: 17, end: 59, is_context: false, group_break: false)

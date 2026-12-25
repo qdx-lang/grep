@@ -85,11 +85,11 @@ pub fn is_ignored(rules: List[IgnoreRule], path: string, name: string, is_dir: b
 }
 test is_ignored_handles_wildcards_dirs_anchors_and_negation {
   let rules = parse_gitignore("# comment\nbuild/\n*.log\n!keep.log\n/root_only.txt\n", ".");
-  is_ignored(rules, "build", "build", true) == true
+  is_ignored(rules, "build", "build", true)
     and is_ignored(rules, "build", "build", false) == false
-    and is_ignored(rules, "sub/a.log", "a.log", false) == true
+    and is_ignored(rules, "sub/a.log", "a.log", false)
     and is_ignored(rules, "sub/keep.log", "keep.log", false) == false
-    and is_ignored(rules, "root_only.txt", "root_only.txt", false) == true
+    and is_ignored(rules, "root_only.txt", "root_only.txt", false)
     and is_ignored(rules, "sub/root_only.txt", "root_only.txt", false) == false
-    and is_ignored(rules, ".git", ".git", true) == true
+    and is_ignored(rules, ".git", ".git", true)
 }

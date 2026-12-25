@@ -293,5 +293,5 @@ test parse_regex_parses_alternation_classes_quantifiers_and_rejects_errors {
   let bad1 = match parse_regex("(abc") { Err(_) => true, Ok(_) => false };
   let bad2 = match parse_regex("[z-a]") { Err(_) => true, Ok(_) => false };
   let bad3 = match parse_regex("*abc") { Err(_) => true, Ok(_) => false };
-  ok1 == true and ok2 == true and bad1 == true and bad2 == true and bad3 == true
+  ok1 and ok2 and bad1 and bad2 and bad3
 }

@@ -22,10 +22,10 @@ pub union ExtractedLiteral {
 fn fold_byte_range(r: ByteRange) -> List[ByteRange] {
   let lo = i64(r.lo);
   let hi = i64(r.hi);
-  let up_lo = if lo < 65 { 65 } else { lo };
-  let up_hi = if hi > 90 { 90 } else { hi };
-  let low_lo = if lo < 97 { 97 } else { lo };
-  let low_hi = if hi > 122 { 122 } else { hi };
+  let up_lo = lo.max(65);
+  let up_hi = hi.min(90);
+  let low_lo = lo.max(97);
+  let low_hi = hi.min(122);
   let mut out: List[ByteRange] = [r];
   if up_lo <= up_hi { out = Cons(head: ByteRange(lo: u8(up_lo + 32), hi: u8(up_hi + 32)), tail: out); };
   if low_lo <= low_hi { out = Cons(head: ByteRange(lo: u8(low_lo - 32), hi: u8(low_hi - 32)), tail: out); };
@@ -46,7 +46,7 @@ fn merge_sorted_ranges(ranges: List[ByteRange], acc: List[ByteRange]) -> List[By
       Nil() => merge_sorted_ranges(tail, [r]),
       Cons(prev, rest) =>
         if i64(r.lo) <= i64(prev.hi) + 1 {
-          let hi = if r.hi > prev.hi { r.hi } else { prev.hi };
+          let hi = r.hi.max(prev.hi);
           merge_sorted_ranges(tail, Cons(head: ByteRange(lo: prev.lo, hi: hi), tail: rest))
         } else {
           merge_sorted_ranges(tail, Cons(head: r, tail: acc))
@@ -320,5 +320,5 @@ test extract_literal_detects_exact_required_and_first_bytes {
   let has_two_starts = match first { LitFirstBytes(bs) => bs.len() == 2, LitNone() | LitExact(..) | LitRequired(..) => false };
   exact == LitExact(needle: "hello", ignore_case: false)
     and req == LitRequired(needle: "fn ", ignore_case: false)
-    and has_two_starts == true
+    and has_two_starts
 }
