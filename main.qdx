@@ -43,8 +43,12 @@ fn process_items(items: Vec[WalkItem@walk], idx: i64, buf: bytes, opts: GrepOpti
   search_opts: SearchOptions@search, show_filename: bool, use_color: bool, state: RunState) -> RunState using (io) {
   if idx >= items.len() or state.stopped_early { state }
   else {
-    let check_bin = opts.binary_mode != BinText@cli();
-    let skip_bin = opts.binary_mode == BinWithoutMatch@cli();
+    let effective_bin = match opts.binary_mode {
+      Some(m) => m,
+      None() => if opts.use_gitignore { BinWithoutMatch@cli() } else { BinBinary@cli() }
+    };
+    let check_bin = effective_bin != BinText@cli();
+    let skip_bin = effective_bin == BinWithoutMatch@cli();
     let next_state = match items.at(idx) {
       WalkError(path, msg) => {
         if not opts.no_messages { print_error("grep: {path}: {msg}"); };
@@ -136,7 +140,16 @@ fn run_grep(opts: GrepOptions@cli) -> i64 using (io) {
             FileNever() => false,
             FileAuto() => opts.recursive or input_paths.len() > 1
           };
-          let items = collect_targets@walk(input_paths, opts.recursive);
+          let walk_opts = WalkOptions@walk(
+            recursive: opts.recursive,
+            use_gitignore: opts.use_gitignore,
+            include_hidden: opts.include_hidden,
+            max_depth: opts.max_depth,
+            includes: opts.includes,
+            excludes: opts.excludes,
+            exclude_dirs: opts.exclude_dirs
+          );
+          let items = collect_targets@walk(input_paths, walk_opts);
           let buf = raw_alloc(stream_chunk_size@search);
           let final = process_items(items, 0, buf, opts, search_opts, show_filename, use_color,
             RunState(any_match: false, any_error: false, stopped_early: false));

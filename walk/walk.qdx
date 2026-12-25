@@ -1,3 +1,13 @@
+pub record WalkOptions {
+  recursive: bool,
+  use_gitignore: bool,
+  include_hidden: bool,
+  max_depth: Option[i64],
+  includes: List[string],
+  excludes: List[string],
+  exclude_dirs: List[string]
+}
+
 pub union WalkItem {
   WalkFile(path: string),
   WalkError(path: string, message: string)
@@ -14,42 +24,90 @@ test join_path_avoids_double_slashes {
     and join_path(".", "a.qdx") == "a.qdx"
 }
 
-fn walk_dir_entries(dir: string, entries: List[string], out: Vec[WalkItem]) -> Vec[WalkItem] using (io) {
+fn matches_any_glob(globs: List[string], name: string, path: string) -> bool {
+  globs.any(|g| glob_match@ignore(g, name) or glob_match@ignore(g, path))
+}
+
+fn file_allowed(opts: WalkOptions, name: string, path: string) -> bool {
+  let not_excluded = not matches_any_glob(opts.excludes, name, path);
+  let included = if opts.includes.len() == 0 { true } else { matches_any_glob(opts.includes, name, path) };
+  not_excluded and included
+}
+
+fn load_dir_rules(dir: string, parent_rules: List[IgnoreRule@ignore]) -> List[IgnoreRule@ignore] using (io) {
+  let gi_path = join_path(dir, ".gitignore");
+  let with_gi = match read_text@std/os(gi_path) {
+    Ok(text) => parent_rules ++ parse_gitignore@ignore(text, dir),
+    Err(_) => parent_rules
+  };
+  let ig_path = join_path(dir, ".ignore");
+  match read_text@std/os(ig_path) {
+    Ok(text) => with_gi ++ parse_gitignore@ignore(text, dir),
+    Err(_) => with_gi
+  }
+}
+
+fn depth_allows(max_depth: Option[i64], depth: i64) -> bool {
+  match max_depth {
+    None() => true,
+    Some(limit) => depth < limit
+  }
+}
+
+fn walk_dir_entries(dir: string, entries: List[string], depth: i64,
+  opts: WalkOptions, rules: List[IgnoreRule@ignore], out: Vec[WalkItem]) -> Vec[WalkItem] using (io) {
   match entries {
     Nil() => out,
     Cons(name, tail) => {
       let full = join_path(dir, name);
-      let next = if is_directory@std/os(full) { walk_directory(full, out) }
-        else { out.push(WalkFile(path: full)) };
-      walk_dir_entries(dir, tail, next)
+      let is_dir = is_directory@std/os(full);
+      let hidden_skip = opts.use_gitignore and not opts.include_hidden and is_hidden_name@ignore(name);
+      let gitignore_skip = opts.use_gitignore and is_ignored@ignore(rules, full, name, is_dir);
+      let next = if hidden_skip or gitignore_skip {
+        out
+      } else if is_dir {
+        if matches_any_glob(opts.exclude_dirs, name, full) or not depth_allows(opts.max_depth, depth + 1) {
+          out
+        } else {
+          walk_directory(full, depth + 1, opts, rules, out)
+        }
+      } else {
+        if file_allowed(opts, name, full) { out.push(WalkFile(path: full)) } else { out }
+      };
+      walk_dir_entries(dir, tail, depth, opts, rules, next)
     }
   }
 }
 
-fn walk_directory(dir: string, out: Vec[WalkItem]) -> Vec[WalkItem] using (io) {
+fn walk_directory(dir: string, depth: i64, opts: WalkOptions,
+  parent_rules: List[IgnoreRule@ignore], out: Vec[WalkItem]) -> Vec[WalkItem] using (io) {
+  let rules = if opts.use_gitignore { load_dir_rules(dir, parent_rules) } else { parent_rules };
   match file_names@std/os(dir) {
     Err(e) => out.push(WalkError(path: dir, message: format("{e}"))),
-    Ok(names) => walk_dir_entries(dir, names.sort(), out)
+    Ok(names) => walk_dir_entries(dir, names.sort(), depth, opts, rules, out)
   }
 }
 
-fn collect_loop(paths: List[string], recursive: bool, out: Vec[WalkItem]) -> Vec[WalkItem] using (io) {
+fn collect_loop(paths: List[string], opts: WalkOptions, out: Vec[WalkItem]) -> Vec[WalkItem] using (io) {
   match paths {
     Nil() => out,
     Cons(path, tail) => {
       let next = if path == "-" {
         out.push(WalkFile(path: path))
       } else if is_directory@std/os(path) {
-        if recursive { walk_directory(path, out) }
-        else { out.push(WalkError(path: path, message: "Is a directory")) }
+        if opts.recursive {
+          if depth_allows(opts.max_depth, 0) { walk_directory(path, 0, opts, [], out) } else { out }
+        } else {
+          out.push(WalkError(path: path, message: "Is a directory"))
+        }
       } else {
         out.push(WalkFile(path: path))
       };
-      collect_loop(tail, recursive, next)
+      collect_loop(tail, opts, next)
     }
   }
 }
 
-pub fn collect_targets(paths: List[string], recursive: bool) -> Vec[WalkItem] using (io) {
-  collect_loop(paths, recursive, empty_vec())
+pub fn collect_targets(paths: List[string], opts: WalkOptions) -> Vec[WalkItem] using (io) {
+  collect_loop(paths, opts, empty_vec())
 }

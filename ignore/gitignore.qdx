@@ -1,0 +1,95 @@
+pub record IgnoreRule {
+  pattern: string,
+  negated: bool,
+  dir_only: bool,
+  anchored: bool,
+  base_dir: string
+}
+
+fn strip_cr(line: string) -> string {
+  if line.len() > 0 and line.byte_at(line.len() - 1) == 13 {
+    line.slice(0, line.len() - 1)
+  } else { line }
+}
+
+fn parse_rule_line(raw: string, base_dir: string) -> Option[IgnoreRule] {
+  let line = strip_cr(raw);
+  if line.len() == 0 or line.byte_at(0) == '#' { None() }
+  else {
+    let negated = line.byte_at(0) == '!';
+    let after_neg = if negated { line.slice(1, line.len()) } else { line };
+    if after_neg.len() == 0 { None() }
+    else {
+      let dir_only = after_neg.ends_with("/");
+      let after_dir = if dir_only { after_neg.slice(0, after_neg.len() - 1) } else { after_neg };
+      if after_dir.len() == 0 { None() }
+      else {
+        let leading_slash = after_dir.byte_at(0) == '/';
+        let cleaned = if leading_slash { after_dir.slice(1, after_dir.len()) } else { after_dir };
+        let anchored = leading_slash or cleaned.contains("/");
+        Some(value: IgnoreRule(pattern: cleaned, negated: negated, dir_only: dir_only, anchored: anchored, base_dir: base_dir))
+      }
+    }
+  }
+}
+
+fn parse_rules_loop(lines: List[string], base_dir: string, acc: List[IgnoreRule]) -> List[IgnoreRule] {
+  match lines {
+    Nil() => acc.reverse(),
+    Cons(head, tail) => match parse_rule_line(head, base_dir) {
+      None() => parse_rules_loop(tail, base_dir, acc),
+      Some(rule) => parse_rules_loop(tail, base_dir, Cons(head: rule, tail: acc))
+    }
+  }
+}
+
+pub fn parse_gitignore(content: string, base_dir: string) -> List[IgnoreRule] {
+  parse_rules_loop(content.lines(), base_dir, [])
+}
+
+fn relative_to_base(path: string, base_dir: string) -> Option[string] {
+  if base_dir == "" or base_dir == "." {
+    Some(value: if path.starts_with("./") { path.slice(2, path.len()) } else { path })
+  } else {
+    let prefix = if base_dir.ends_with("/") { base_dir } else { format("{base_dir}/") };
+    if path.starts_with(prefix) { Some(value: path.slice(prefix.len(), path.len())) }
+    else { None() }
+  }
+}
+
+fn rule_matches(rule: IgnoreRule, path: string, name: string, is_dir: bool) -> bool {
+  if rule.dir_only and not is_dir { false }
+  else {
+    match relative_to_base(path, rule.base_dir) {
+      None() => false,
+      Some(rel) =>
+        if rule.anchored { glob_match(rule.pattern, rel) }
+        else { glob_match(rule.pattern, name) or glob_match(rule.pattern, rel) }
+    }
+  }
+}
+
+fn eval_rules_loop(rules: List[IgnoreRule], path: string, name: string, is_dir: bool, ignored: bool) -> bool {
+  match rules {
+    Nil() => ignored,
+    Cons(r, tail) => {
+      let next = if rule_matches(r, path, name, is_dir) { not r.negated } else { ignored };
+      eval_rules_loop(tail, path, name, is_dir, next)
+    }
+  }
+}
+
+pub fn is_ignored(rules: List[IgnoreRule], path: string, name: string, is_dir: bool) -> bool {
+  if is_dir and name == ".git" { true }
+  else { eval_rules_loop(rules, path, name, is_dir, false) }
+}
+test is_ignored_handles_wildcards_dirs_anchors_and_negation {
+  let rules = parse_gitignore("# comment\nbuild/\n*.log\n!keep.log\n/root_only.txt\n", ".");
+  is_ignored(rules, "build", "build", true) == true
+    and is_ignored(rules, "build", "build", false) == false
+    and is_ignored(rules, "sub/a.log", "a.log", false) == true
+    and is_ignored(rules, "sub/keep.log", "keep.log", false) == false
+    and is_ignored(rules, "root_only.txt", "root_only.txt", false) == true
+    and is_ignored(rules, "sub/root_only.txt", "root_only.txt", false) == false
+    and is_ignored(rules, ".git", ".git", true) == true
+}

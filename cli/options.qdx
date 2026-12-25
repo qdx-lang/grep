@@ -35,11 +35,17 @@ pub record GrepOptions {
   quiet: bool,
   no_messages: bool,
   recursive: bool,
+  use_gitignore: bool,
+  include_hidden: bool,
+  max_depth: Option[i64],
+  includes: List[string],
+  excludes: List[string],
+  exclude_dirs: List[string],
   max_count: Option[i64],
   before_context: i64,
   after_context: i64,
   color_mode: ColorMode,
-  binary_mode: BinaryMode,
+  binary_mode: Option[BinaryMode],
   patterns: List[string],
   pattern_files: List[string],
   paths: List[string]
@@ -69,11 +75,17 @@ pub fn default_options() -> GrepOptions {
     quiet: false,
     no_messages: false,
     recursive: false,
+    use_gitignore: false,
+    include_hidden: false,
+    max_depth: None(),
+    includes: [],
+    excludes: [],
+    exclude_dirs: [],
     max_count: None(),
     before_context: 0,
     after_context: 0,
     color_mode: ColorNever(),
-    binary_mode: BinBinary(),
+    binary_mode: None(),
     patterns: [],
     pattern_files: [],
     paths: []
@@ -153,8 +165,8 @@ fn parse_short_cluster(cluster: string, idx: i64, rest: List[string], opts: Grep
     else if ch == 'q' { next.quiet = true; parse_short_cluster(cluster, idx + 1, rest, next, pos) }
     else if ch == 's' { next.no_messages = true; parse_short_cluster(cluster, idx + 1, rest, next, pos) }
     else if ch == 'r' or ch == 'R' { next.recursive = true; parse_short_cluster(cluster, idx + 1, rest, next, pos) }
-    else if ch == 'a' { next.binary_mode = BinText(); parse_short_cluster(cluster, idx + 1, rest, next, pos) }
-    else if ch == 'I' { next.binary_mode = BinWithoutMatch(); parse_short_cluster(cluster, idx + 1, rest, next, pos) }
+    else if ch == 'a' { next.binary_mode = Some(value: BinText()); parse_short_cluster(cluster, idx + 1, rest, next, pos) }
+    else if ch == 'I' { next.binary_mode = Some(value: BinWithoutMatch()); parse_short_cluster(cluster, idx + 1, rest, next, pos) }
     else if ch == 'V' { ShowVersion() }
     else if ch == 'e' {
       let got = if tail_text.len() > 0 { Ok(value: (tail_text, rest)) } else { take_value(rest, "-e") };
@@ -254,7 +266,50 @@ fn parse_loop(args: List[string], opts: GrepOptions, pos: List[string]) -> Parse
       else if head == "--quiet" or head == "--silent" { next.quiet = true; parse_loop(tail, next, pos) }
       else if head == "--no-messages" { next.no_messages = true; parse_loop(tail, next, pos) }
       else if head == "--recursive" or head == "--dereference-recursive" { next.recursive = true; parse_loop(tail, next, pos) }
-      else if head == "--text" { next.binary_mode = BinText(); parse_loop(tail, next, pos) }
+      else if head == "--gitignore" { next.use_gitignore = true; parse_loop(tail, next, pos) }
+      else if head == "--hidden" { next.include_hidden = true; parse_loop(tail, next, pos) }
+      else if head == "--text" { next.binary_mode = Some(value: BinText()); parse_loop(tail, next, pos) }
+      else if head == "--max-depth" {
+        match take_value(tail, "--max-depth") {
+          Err(msg) => ArgError(message: msg),
+          Ok(p) => {
+            let (val, after) = p;
+            match parse_nonneg_int("--max-depth", val) {
+              Err(msg) => ArgError(message: msg),
+              Ok(n) => { next.max_depth = Some(value: n); parse_loop(after, next, pos) }
+            }
+          }
+        }
+      } else if head.starts_with("--max-depth=") {
+        match parse_nonneg_int("--max-depth", head.slice(12, head.len())) {
+          Err(msg) => ArgError(message: msg),
+          Ok(n) => { next.max_depth = Some(value: n); parse_loop(tail, next, pos) }
+        }
+      } else if head == "--include" {
+        match take_value(tail, "--include") {
+          Err(msg) => ArgError(message: msg),
+          Ok(p) => { let (val, after) = p; next.includes = Cons(head: val, tail: next.includes); parse_loop(after, next, pos) }
+        }
+      } else if head.starts_with("--include=") {
+        next.includes = Cons(head: head.slice(10, head.len()), tail: next.includes);
+        parse_loop(tail, next, pos)
+      } else if head == "--exclude" {
+        match take_value(tail, "--exclude") {
+          Err(msg) => ArgError(message: msg),
+          Ok(p) => { let (val, after) = p; next.excludes = Cons(head: val, tail: next.excludes); parse_loop(after, next, pos) }
+        }
+      } else if head.starts_with("--exclude=") {
+        next.excludes = Cons(head: head.slice(10, head.len()), tail: next.excludes);
+        parse_loop(tail, next, pos)
+      } else if head == "--exclude-dir" {
+        match take_value(tail, "--exclude-dir") {
+          Err(msg) => ArgError(message: msg),
+          Ok(p) => { let (val, after) = p; next.exclude_dirs = Cons(head: val, tail: next.exclude_dirs); parse_loop(after, next, pos) }
+        }
+      } else if head.starts_with("--exclude-dir=") {
+        next.exclude_dirs = Cons(head: head.slice(14, head.len()), tail: next.exclude_dirs);
+        parse_loop(tail, next, pos)
+      }
       else if head == "--regexp" {
         match take_value(tail, "--regexp") {
           Err(msg) => ArgError(message: msg),
@@ -347,7 +402,7 @@ fn parse_loop(args: List[string], opts: GrepOptions, pos: List[string]) -> Parse
       } else if head.starts_with("--binary-files=") {
         match parse_binary_mode(head.slice(15, head.len())) {
           Err(msg) => ArgError(message: msg),
-          Ok(mode) => { next.binary_mode = mode; parse_loop(tail, next, pos) }
+          Ok(mode) => { next.binary_mode = Some(value: mode); parse_loop(tail, next, pos) }
         }
       } else if head.starts_with("--") {
         ArgError(message: format("unrecognized option '{head}'"))
@@ -404,6 +459,12 @@ pub fn help_text() -> string {
     ++ "  -C, --context=NUM         print NUM lines of output context\n"
     ++ "      --color[=WHEN]        highlight matches (auto, always, never)\n"
     ++ "  -r, -R, --recursive       search directories recursively\n"
+    ++ "      --gitignore           respect .gitignore / .ignore and skip hidden/binary files\n"
+    ++ "      --hidden              include hidden files when --gitignore is active\n"
+    ++ "      --max-depth=NUM       limit directory recursion depth\n"
+    ++ "      --include=GLOB        search only files matching GLOB\n"
+    ++ "      --exclude=GLOB        skip files matching GLOB\n"
+    ++ "      --exclude-dir=GLOB    skip directories matching GLOB\n"
     ++ "  -a, --text                treat binary files as text\n"
     ++ "  -I                        skip binary files\n"
     ++ "      --binary-files=TYPE   binary, without-match, or text\n"
