@@ -1,26 +1,77 @@
+const ansi_reset: bytes = "\x1b[m"
+
+const ansi_match: bytes = "\x1b[01;31m"
+
+const ansi_file: bytes = "\x1b[35m"
+
+const ansi_line: bytes = "\x1b[32m"
+
+const ansi_sep: bytes = "\x1b[36m"
+
+fn colorize_line_loop(data: bytes, line_end: i64, spans: Vec[Span@regex], idx: i64, cursor: i64, out: Vec[bytes]) -> Vec[bytes] {
+  if idx >= spans.len() {
+    if cursor < line_end { out.push(data.slice(cursor, line_end)) } else { out }
+  } else {
+    let sp = spans.at(idx);
+    let with_pre = if sp.start > cursor { out.push(data.slice(cursor, sp.start)) } else { out };
+    let with_match = with_pre.push(ansi_match).push(data.slice(sp.start, sp.end)).push(ansi_reset);
+    colorize_line_loop(data, line_end, spans, idx + 1, sp.end, with_match)
+  }
+}
+
+fn push_prefix(out: Vec[bytes], filename: string, show_filename: bool,
+  show_line_num: bool, line_num: i64, sep: bytes, color: bool) -> Vec[bytes] {
+  let o1 = if show_filename {
+    if color { out.push(ansi_file).push(filename.to_bytes()).push(ansi_reset).push(ansi_sep).push(sep).push(ansi_reset) }
+    else { out.push(filename.to_bytes()).push(sep) }
+  } else { out };
+  if show_line_num {
+    if color { o1.push(ansi_line).push(line_num.to_text().to_bytes()).push(ansi_reset).push(ansi_sep).push(sep).push(ansi_reset) }
+    else { o1.push(line_num.to_text().to_bytes()).push(sep) }
+  } else { o1 }
+}
+
 fn emit_hits_loop(data: bytes, hits: Vec[LineHit@search], idx: i64,
-  prefix: string, show_line_num: bool, out: Vec[bytes]) -> Vec[bytes] {
+  filename: string, show_filename: bool, show_line_num: bool,
+  color: bool, search_opts: SearchOptions@search, out: Vec[bytes]) -> Vec[bytes] {
   if idx >= hits.len() { out }
   else {
     let h = hits.at(idx);
-    let head = if show_line_num { format("{prefix}{}:", h.line_number).to_bytes() }
-      else { prefix.to_bytes() };
-    let line = data.slice(h.start, h.end);
-    let next = out.push(head).push(line).push("\n");
-    emit_hits_loop(data, hits, idx + 1, prefix, show_line_num, next)
+    let o0 = if h.group_break {
+      if color { out.push(ansi_sep).push("--").push(ansi_reset).push("\n") }
+      else { out.push("--\n") }
+    } else { out };
+    let sep: bytes = if h.is_context { "-" } else { ":" };
+    let o1 = push_prefix(o0, filename, show_filename, show_line_num, h.line_number, sep, color);
+    let o2 = if color and not h.is_context and not search_opts.invert {
+      if search_opts.only_matching {
+        o1.push(ansi_match).push(data.slice(h.start, h.end)).push(ansi_reset)
+      } else {
+        let spans = find_line_match_spans@search(data, h.start, h.end, search_opts);
+        colorize_line_loop(data, h.end, spans, 0, h.start, o1)
+      }
+    } else {
+      o1.push(data.slice(h.start, h.end))
+    };
+    emit_hits_loop(data, hits, idx + 1, filename, show_filename, show_line_num, color, search_opts, o2.push("\n"))
   }
 }
 
 pub fn format_hits(data: bytes, hits: Vec[LineHit@search], filename: string,
-  show_filename: bool, show_line_num: bool) -> bytes {
-  let prefix = if show_filename { format("{filename}:") } else { "" };
-  emit_hits_loop(data, hits, 0, prefix, show_line_num, empty_vec()).to_list().join("")
+  show_filename: bool, show_line_num: bool, color: bool, search_opts: SearchOptions@search) -> bytes {
+  emit_hits_loop(data, hits, 0, filename, show_filename, show_line_num, color, search_opts, empty_vec()).to_list().join("")
 }
-test format_hits_formats_lines_with_optional_filename_and_number {
+test format_hits_formats_lines_with_optional_filename_number_context_and_color {
   let data: bytes = "one\ntwo\nthree\n";
-  let hits = empty_vec().push(LineHit@search(line_number: 2, start: 4, end: 7));
-  format_hits(data, hits, "a.txt", false, false) == "two\n"
-    and format_hits(data, hits, "a.txt", true, true) == "a.txt:2:two\n"
+  let opts = SearchOptions@search(patterns: ["two"], compiled_regex: None(), ignore_case: false, invert: false,
+    word: false, line_exact: false, only_matching: false, count_only: false, quiet: false,
+    max_count: None(), before_context: 0, after_context: 0, need_line_numbers: true);
+  let hits = empty_vec().push(LineHit@search(line_number: 2, start: 4, end: 7, is_context: false, group_break: false));
+  let ctx = empty_vec().push(LineHit@search(line_number: 1, start: 0, end: 3, is_context: true, group_break: false));
+  format_hits(data, hits, "a.txt", false, false, false, opts) == "two\n"
+    and format_hits(data, hits, "a.txt", true, true, false, opts) == "a.txt:2:two\n"
+    and format_hits(data, ctx, "a.txt", true, true, false, opts) == "a.txt-1-one\n"
+    and format_hits(data, hits, "a.txt", false, false, true, opts) == "\x1b[01;31mtwo\x1b[m\n"
 }
 
 pub fn format_count(count: i64, filename: string, show_filename: bool) -> string {

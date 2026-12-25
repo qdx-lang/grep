@@ -16,7 +16,8 @@ pub union State {
 pub record CompiledRegex {
   states: Vec[State],
   start: i64,
-  literal: ExtractedLiteral
+  literal: ExtractedLiteral,
+  dfa: Option[CompiledDfa]
 }
 
 record CompileOut {
@@ -119,7 +120,8 @@ pub fn compile_patterns(patterns: List[string], ignore_case: bool, word: bool, l
   let lit = extract_literal(hir);
   let init = empty_vec().push(StMatch());
   let built = compile_hir(hir, init, 0);
-  Ok(value: CompiledRegex(states: built.states, start: built.entry, literal: lit))
+  let dfa = build_dfa(built.states, built.entry);
+  Ok(value: CompiledRegex(states: built.states, start: built.entry, literal: lit, dfa: dfa))
 }
 
 pub fn compile_regex(pattern: string, ignore_case: bool, word: bool, line_exact: bool) -> Result[CompiledRegex, RegexError] {
@@ -216,8 +218,13 @@ fn is_match_loop(re: CompiledRegex, data: bytes, line_start: i64, line_end: i64,
 }
 
 pub fn is_match_slice(re: CompiledRegex, data: bytes, line_start: i64, line_end: i64) -> bool {
-  let seen = make_zeros(re.states.len(), empty_vec());
-  is_match_loop(re, data, line_start, line_end, line_start, 1, empty_vec(), seen)
+  match re.dfa {
+    Some(dfa) => dfa_is_match(dfa, data, line_start, line_end),
+    None() => {
+      let seen = make_zeros(re.states.len(), empty_vec());
+      is_match_loop(re, data, line_start, line_end, line_start, 1, empty_vec(), seen)
+    }
+  }
 }
 test nfa_stays_linear_on_pathological_pattern {
   let evil = compile_regex("a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaa", false, false, false).unwrap();

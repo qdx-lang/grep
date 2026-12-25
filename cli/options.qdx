@@ -12,6 +12,13 @@ pub union FilenameMode {
   FileNever()
 }
 
+#[derive(Equal, Show, Report)]
+pub union ColorMode {
+  ColorAuto(),
+  ColorAlways(),
+  ColorNever()
+}
+
 pub record GrepOptions {
   fixed_strings: bool,
   ignore_case: bool,
@@ -29,6 +36,9 @@ pub record GrepOptions {
   no_messages: bool,
   recursive: bool,
   max_count: Option[i64],
+  before_context: i64,
+  after_context: i64,
+  color_mode: ColorMode,
   binary_mode: BinaryMode,
   patterns: List[string],
   pattern_files: List[string],
@@ -60,6 +70,9 @@ pub fn default_options() -> GrepOptions {
     no_messages: false,
     recursive: false,
     max_count: None(),
+    before_context: 0,
+    after_context: 0,
+    color_mode: ColorNever(),
     binary_mode: BinBinary(),
     patterns: [],
     pattern_files: [],
@@ -79,6 +92,13 @@ fn parse_binary_mode(value: string) -> Result[BinaryMode, string] {
   else if value == "without-match" { Ok(value: BinWithoutMatch()) }
   else if value == "text" { Ok(value: BinText()) }
   else { Err(error: format("unknown binary-files type '{value}'")) }
+}
+
+fn parse_color_mode(value: string) -> Result[ColorMode, string] {
+  if value == "auto" { Ok(value: ColorAuto()) }
+  else if value == "always" { Ok(value: ColorAlways()) }
+  else if value == "never" { Ok(value: ColorNever()) }
+  else { Err(error: format("unknown color mode '{value}'")) }
 }
 
 fn take_value(rest: List[string], flag: string) -> Result[(string, List[string]), string] {
@@ -147,6 +167,42 @@ fn parse_short_cluster(cluster: string, idx: i64, rest: List[string], opts: Grep
       match got {
         Err(msg) => ArgError(message: msg),
         Ok(p) => { let (val, after) = p; next.pattern_files = Cons(head: val, tail: next.pattern_files); parse_loop(after, next, pos) }
+      }
+    } else if ch == 'A' {
+      let got = if tail_text.len() > 0 { Ok(value: (tail_text, rest)) } else { take_value(rest, "-A") };
+      match got {
+        Err(msg) => ArgError(message: msg),
+        Ok(p) => {
+          let (val, after) = p;
+          match parse_nonneg_int("-A", val) {
+            Err(msg) => ArgError(message: msg),
+            Ok(n) => { next.after_context = n; parse_loop(after, next, pos) }
+          }
+        }
+      }
+    } else if ch == 'B' {
+      let got = if tail_text.len() > 0 { Ok(value: (tail_text, rest)) } else { take_value(rest, "-B") };
+      match got {
+        Err(msg) => ArgError(message: msg),
+        Ok(p) => {
+          let (val, after) = p;
+          match parse_nonneg_int("-B", val) {
+            Err(msg) => ArgError(message: msg),
+            Ok(n) => { next.before_context = n; parse_loop(after, next, pos) }
+          }
+        }
+      }
+    } else if ch == 'C' {
+      let got = if tail_text.len() > 0 { Ok(value: (tail_text, rest)) } else { take_value(rest, "-C") };
+      match got {
+        Err(msg) => ArgError(message: msg),
+        Ok(p) => {
+          let (val, after) = p;
+          match parse_nonneg_int("-C", val) {
+            Err(msg) => ArgError(message: msg),
+            Ok(n) => { next.before_context = n; next.after_context = n; parse_loop(after, next, pos) }
+          }
+        }
       }
     } else if ch == 'm' {
       let got = if tail_text.len() > 0 { Ok(value: (tail_text, rest)) } else { take_value(rest, "-m") };
@@ -231,6 +287,63 @@ fn parse_loop(args: List[string], opts: GrepOptions, pos: List[string]) -> Parse
           Err(msg) => ArgError(message: msg),
           Ok(n) => { next.max_count = Some(value: n); parse_loop(tail, next, pos) }
         }
+      } else if head == "--color" or head == "--colour" {
+        next.color_mode = ColorAlways();
+        parse_loop(tail, next, pos)
+      } else if head.starts_with("--color=") or head.starts_with("--colour=") {
+        let eq = if head.starts_with("--color=") { 8 } else { 9 };
+        match parse_color_mode(head.slice(eq, head.len())) {
+          Err(msg) => ArgError(message: msg),
+          Ok(mode) => { next.color_mode = mode; parse_loop(tail, next, pos) }
+        }
+      } else if head == "--after-context" {
+        match take_value(tail, "--after-context") {
+          Err(msg) => ArgError(message: msg),
+          Ok(p) => {
+            let (val, after) = p;
+            match parse_nonneg_int("--after-context", val) {
+              Err(msg) => ArgError(message: msg),
+              Ok(n) => { next.after_context = n; parse_loop(after, next, pos) }
+            }
+          }
+        }
+      } else if head.starts_with("--after-context=") {
+        match parse_nonneg_int("--after-context", head.slice(16, head.len())) {
+          Err(msg) => ArgError(message: msg),
+          Ok(n) => { next.after_context = n; parse_loop(tail, next, pos) }
+        }
+      } else if head == "--before-context" {
+        match take_value(tail, "--before-context") {
+          Err(msg) => ArgError(message: msg),
+          Ok(p) => {
+            let (val, after) = p;
+            match parse_nonneg_int("--before-context", val) {
+              Err(msg) => ArgError(message: msg),
+              Ok(n) => { next.before_context = n; parse_loop(after, next, pos) }
+            }
+          }
+        }
+      } else if head.starts_with("--before-context=") {
+        match parse_nonneg_int("--before-context", head.slice(17, head.len())) {
+          Err(msg) => ArgError(message: msg),
+          Ok(n) => { next.before_context = n; parse_loop(tail, next, pos) }
+        }
+      } else if head == "--context" {
+        match take_value(tail, "--context") {
+          Err(msg) => ArgError(message: msg),
+          Ok(p) => {
+            let (val, after) = p;
+            match parse_nonneg_int("--context", val) {
+              Err(msg) => ArgError(message: msg),
+              Ok(n) => { next.before_context = n; next.after_context = n; parse_loop(after, next, pos) }
+            }
+          }
+        }
+      } else if head.starts_with("--context=") {
+        match parse_nonneg_int("--context", head.slice(10, head.len())) {
+          Err(msg) => ArgError(message: msg),
+          Ok(n) => { next.before_context = n; next.after_context = n; parse_loop(tail, next, pos) }
+        }
       } else if head.starts_with("--binary-files=") {
         match parse_binary_mode(head.slice(15, head.len())) {
           Err(msg) => ArgError(message: msg),
@@ -286,6 +399,10 @@ pub fn help_text() -> string {
     ++ "  -q, --quiet, --silent     suppress all normal output\n"
     ++ "  -s, --no-messages         suppress error messages\n"
     ++ "  -m, --max-count=NUM       stop after NUM selected lines\n"
+    ++ "  -A, --after-context=NUM   print NUM lines of trailing context\n"
+    ++ "  -B, --before-context=NUM  print NUM lines of leading context\n"
+    ++ "  -C, --context=NUM         print NUM lines of output context\n"
+    ++ "      --color[=WHEN]        highlight matches (auto, always, never)\n"
     ++ "  -r, -R, --recursive       search directories recursively\n"
     ++ "  -a, --text                treat binary files as text\n"
     ++ "  -I                        skip binary files\n"

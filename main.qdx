@@ -40,7 +40,7 @@ fn write_bytes_stdout(data: bytes) -> () using (io) {
 }
 
 fn process_items(items: Vec[WalkItem@walk], idx: i64, buf: bytes, opts: GrepOptions@cli,
-  search_opts: SearchOptions@search, show_filename: bool, state: RunState) -> RunState using (io) {
+  search_opts: SearchOptions@search, show_filename: bool, use_color: bool, state: RunState) -> RunState using (io) {
   if idx >= items.len() or state.stopped_early { state }
   else {
     let check_bin = opts.binary_mode != BinText@cli();
@@ -54,7 +54,7 @@ fn process_items(items: Vec[WalkItem@walk], idx: i64, buf: bytes, opts: GrepOpti
         let display = if path == "-" { "(standard input)" } else { path };
         let res = search_file_stream@search(path, buf, check_bin, skip_bin, search_opts, |data, hits| {
           if not opts.quiet and not opts.files_with_matches and not opts.files_without_match and not opts.count_only {
-            write_bytes_stdout(format_hits@output(data, hits, display, show_filename, opts.line_number));
+            write_bytes_stdout(format_hits@output(data, hits, display, show_filename, opts.line_number, use_color, search_opts));
           }
         });
         match res {
@@ -82,7 +82,7 @@ fn process_items(items: Vec[WalkItem@walk], idx: i64, buf: bytes, opts: GrepOpti
         }
       }
     };
-    process_items(items, idx + 1, buf, opts, search_opts, show_filename, next_state)
+    process_items(items, idx + 1, buf, opts, search_opts, show_filename, use_color, next_state)
   }
 }
 
@@ -120,8 +120,14 @@ fn run_grep(opts: GrepOptions@cli) -> i64 using (io) {
             count_only: opts.count_only,
             quiet: quiet_mode,
             max_count: opts.max_count,
+            before_context: opts.before_context,
+            after_context: opts.after_context,
             need_line_numbers: opts.line_number
           );
+          let use_color = match opts.color_mode {
+            ColorAlways() => true,
+            ColorAuto() | ColorNever() => false
+          };
           let input_paths = if opts.paths.len() == 0 {
             if opts.recursive { ["."] } else { ["-"] }
           } else { opts.paths };
@@ -132,7 +138,7 @@ fn run_grep(opts: GrepOptions@cli) -> i64 using (io) {
           };
           let items = collect_targets@walk(input_paths, opts.recursive);
           let buf = raw_alloc(stream_chunk_size@search);
-          let final = process_items(items, 0, buf, opts, search_opts, show_filename,
+          let final = process_items(items, 0, buf, opts, search_opts, show_filename, use_color,
             RunState(any_match: false, any_error: false, stopped_early: false));
           if final.stopped_early and opts.quiet { 0 }
           else if final.any_error { 2 }

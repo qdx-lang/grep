@@ -1,0 +1,292 @@
+const dfa_max_states: i64 = 256
+
+const byte_alphabet: i64 = 256
+
+pub record CompiledDfa {
+  trans: Vec[i64],
+  is_match: Vec[bool],
+  is_match_eol: Vec[bool],
+  start_bol: i64
+}
+
+fn has_word_anchor(states: Vec[State], idx: i64) -> bool {
+  if idx >= states.len() { false }
+  else {
+    match states.at(idx) {
+      StAnchor(kind, _) => match kind {
+        AncWordBoundary() | AncNotWordBoundary() => true,
+        AncLineStart() | AncLineEnd() => has_word_anchor(states, idx + 1)
+      },
+      StByte(..) | StClass(..) | StSplit(..) | StGoto(_) | StMatch() => has_word_anchor(states, idx + 1)
+    }
+  }
+}
+
+fn mark_boundary(marks: Vec[bool], pos: i64) -> Vec[bool] {
+  if pos >= 0 and pos < byte_alphabet { marks.with_at(pos, true) } else { marks }
+}
+
+fn mark_ranges(marks: Vec[bool], ranges: List[ByteRange]) -> Vec[bool] {
+  match ranges {
+    Nil() => marks,
+    Cons(r, tail) => {
+      let m1 = mark_boundary(marks, i64(r.lo));
+      let m2 = mark_boundary(m1, i64(r.hi) + 1);
+      mark_ranges(m2, tail)
+    }
+  }
+}
+
+fn collect_class_marks(states: Vec[State], idx: i64, marks: Vec[bool]) -> Vec[bool] {
+  if idx >= states.len() { marks }
+  else {
+    let next = match states.at(idx) {
+      StByte(b, _) => mark_boundary(mark_boundary(marks, i64(b)), i64(b) + 1),
+      StClass(ranges, _) => mark_ranges(marks, ranges),
+      StAnchor(..) | StSplit(..) | StGoto(_) | StMatch() => marks
+    };
+    collect_class_marks(states, idx + 1, next)
+  }
+}
+
+fn make_false_vec(n: i64, acc: Vec[bool]) -> Vec[bool] {
+  if n <= 0 { acc } else { make_false_vec(n - 1, acc.push(false)) }
+}
+
+record ByteClasses {
+  byte_to_class: Vec[i64],
+  rep_bytes: Vec[u8]
+}
+
+fn build_classes_loop(marks: Vec[bool], b: i64, cur_cls: i64, b2c: Vec[i64], reps: Vec[u8]) -> ByteClasses {
+  if b >= byte_alphabet { ByteClasses(byte_to_class: b2c, rep_bytes: reps) }
+  else if b == 0 or marks.at(b) {
+    let cls = reps.len();
+    build_classes_loop(marks, b + 1, cls, b2c.push(cls), reps.push(u8(b)))
+  } else {
+    build_classes_loop(marks, b + 1, cur_cls, b2c.push(cur_cls), reps)
+  }
+}
+
+fn compute_byte_classes(states: Vec[State]) -> ByteClasses {
+  let marks = collect_class_marks(states, 0, make_false_vec(byte_alphabet, empty_vec()));
+  build_classes_loop(marks, 0, 0, empty_vec(), empty_vec())
+}
+
+record ClosureRes {
+  states: List[i64],
+  seen: Vec[bool],
+  matched: bool,
+  matched_eol: bool
+}
+
+fn close_nfa_state(nfa: Vec[State], id: i64, at_bol: bool, res: ClosureRes) -> ClosureRes {
+  if res.seen.at(id) { res }
+  else {
+    let next_seen = res.seen.with_at(id, true);
+    match nfa.at(id) {
+      StMatch() => ClosureRes(states: res.states, seen: next_seen, matched: true, matched_eol: true),
+      StGoto(next) => close_nfa_state(nfa, next, at_bol,
+        ClosureRes(states: res.states, seen: next_seen, matched: res.matched, matched_eol: res.matched_eol)),
+      StSplit(first, second) => {
+        let r1 = close_nfa_state(nfa, first, at_bol,
+          ClosureRes(states: res.states, seen: next_seen, matched: res.matched, matched_eol: res.matched_eol));
+        close_nfa_state(nfa, second, at_bol, r1)
+      },
+      StAnchor(kind, next) => match kind {
+        AncLineStart() =>
+          if at_bol {
+            close_nfa_state(nfa, next, at_bol,
+              ClosureRes(states: res.states, seen: next_seen, matched: res.matched, matched_eol: res.matched_eol))
+          } else {
+            ClosureRes(states: res.states, seen: next_seen, matched: res.matched, matched_eol: res.matched_eol)
+          },
+        AncLineEnd() => {
+          let eol_check = close_nfa_state(nfa, next, false,
+            ClosureRes(states: [], seen: make_false_vec(nfa.len(), empty_vec()), matched: false, matched_eol: false));
+          ClosureRes(states: res.states, seen: next_seen, matched: res.matched,
+            matched_eol: res.matched_eol or eol_check.matched or eol_check.matched_eol)
+        },
+        AncWordBoundary() | AncNotWordBoundary() =>
+          ClosureRes(states: res.states, seen: next_seen, matched: res.matched, matched_eol: res.matched_eol)
+      },
+      StByte(..) | StClass(..) =>
+        ClosureRes(states: Cons(head: id, tail: res.states), seen: next_seen, matched: res.matched, matched_eol: res.matched_eol)
+    }
+  }
+}
+
+fn close_nfa_list(nfa: Vec[State], ids: List[i64], at_bol: bool, res: ClosureRes) -> ClosureRes {
+  match ids {
+    Nil() => res,
+    Cons(head, tail) => close_nfa_list(nfa, tail, at_bol, close_nfa_state(nfa, head, at_bol, res))
+  }
+}
+
+fn state_key_loop(sorted_ids: List[i64], acc: string) -> string {
+  match sorted_ids {
+    Nil() => acc,
+    Cons(head, tail) => state_key_loop(tail, format("{acc},{head}"))
+  }
+}
+
+fn closure_key(c: ClosureRes) -> string {
+  let m = if c.matched { "M" } else if c.matched_eol { "E" } else { "N" };
+  state_key_loop(c.states.sort(), m)
+}
+
+fn step_nfa_on_byte(nfa: Vec[State], ids: List[i64], b: u8, acc: List[i64]) -> List[i64] {
+  match ids {
+    Nil() => acc,
+    Cons(id, tail) => {
+      let next = match nfa.at(id) {
+        StByte(wanted, target) => if b == wanted { Cons(head: target, tail: acc) } else { acc },
+        StClass(ranges, target) => if byte_in_ranges(b, ranges) { Cons(head: target, tail: acc) } else { acc },
+        StAnchor(..) | StSplit(..) | StGoto(_) | StMatch() => acc
+      };
+      step_nfa_on_byte(nfa, tail, b, next)
+    }
+  }
+}
+
+record DfaBuilder {
+  nfa: Vec[State],
+  nfa_start: i64,
+  classes: ByteClasses,
+  key_to_id: Map[string, i64],
+  state_lists: Vec[List[i64]],
+  is_match: Vec[bool],
+  is_match_eol: Vec[bool],
+  trans: Vec[i64],
+  overflowed: bool
+}
+
+fn append_row_zeros(trans: Vec[i64], count: i64) -> Vec[i64] {
+  if count <= 0 { trans } else { append_row_zeros(trans.push(-1), count - 1) }
+}
+
+record InternRes {
+  builder: DfaBuilder,
+  id: i64
+}
+
+fn intern_closure(b: DfaBuilder, c: ClosureRes) -> InternRes {
+  if not c.matched and not c.matched_eol and c.states.len() == 0 {
+    InternRes(builder: b, id: -1)
+  } else {
+    let key = closure_key(c);
+    match b.key_to_id.value_of(key) {
+      Some(existing) => InternRes(builder: b, id: existing),
+      None() =>
+        if b.state_lists.len() >= dfa_max_states {
+          let mut ov = b;
+          ov.overflowed = true;
+          InternRes(builder: ov, id: -1)
+        } else {
+          let new_id = b.state_lists.len();
+          let mut next = b;
+          next.key_to_id = b.key_to_id.with_entry(key, new_id);
+          next.state_lists = b.state_lists.push(c.states);
+          next.is_match = b.is_match.push(c.matched);
+          next.is_match_eol = b.is_match_eol.push(c.matched_eol);
+          next.trans = append_row_zeros(b.trans, byte_alphabet);
+          InternRes(builder: next, id: new_id)
+        }
+    }
+  }
+}
+
+fn fill_class_transitions(trans: Vec[i64], row_base: i64, b2c: Vec[i64], class_targets: Vec[i64], byte_i: i64) -> Vec[i64] {
+  if byte_i >= byte_alphabet { trans }
+  else {
+    let target = class_targets.at(b2c.at(byte_i));
+    fill_class_transitions(trans.with_at(row_base + byte_i, target), row_base, b2c, class_targets, byte_i + 1)
+  }
+}
+
+fn build_state_classes(b: DfaBuilder, src_states: List[i64], cls_idx: i64, targets: Vec[i64]) -> (DfaBuilder, Vec[i64]) {
+  if b.overflowed or cls_idx >= b.classes.rep_bytes.len() { (b, targets) }
+  else {
+    let rep = b.classes.rep_bytes.at(cls_idx);
+    let moved = step_nfa_on_byte(b.nfa, src_states, rep, []);
+    let with_restart = Cons(head: b.nfa_start, tail: moved);
+    let closed = close_nfa_list(b.nfa, with_restart, false,
+      ClosureRes(states: [], seen: make_false_vec(b.nfa.len(), empty_vec()), matched: false, matched_eol: false));
+    let interned = intern_closure(b, closed);
+    build_state_classes(interned.builder, src_states, cls_idx + 1, targets.push(interned.id))
+  }
+}
+
+fn build_dfa_loop(b: DfaBuilder, cur_id: i64) -> DfaBuilder {
+  if b.overflowed or cur_id >= b.state_lists.len() { b }
+  else if b.is_match.at(cur_id) { build_dfa_loop(b, cur_id + 1) }
+  else {
+    let src_states = b.state_lists.at(cur_id);
+    let (b2, class_targets) = build_state_classes(b, src_states, 0, empty_vec());
+    if b2.overflowed { b2 }
+    else {
+      let mut b3 = b2;
+      b3.trans = fill_class_transitions(b2.trans, cur_id * byte_alphabet, b2.classes.byte_to_class, class_targets, 0);
+      build_dfa_loop(b3, cur_id + 1)
+    }
+  }
+}
+
+pub fn build_dfa(nfa: Vec[State], nfa_start: i64) -> Option[CompiledDfa] {
+  if has_word_anchor(nfa, 0) { None() }
+  else {
+    let classes = compute_byte_classes(nfa);
+    let init_builder = DfaBuilder(
+      nfa: nfa,
+      nfa_start: nfa_start,
+      classes: classes,
+      key_to_id: empty_map(),
+      state_lists: empty_vec(),
+      is_match: empty_vec(),
+      is_match_eol: empty_vec(),
+      trans: empty_vec(),
+      overflowed: false
+    );
+    let start_closure = close_nfa_state(nfa, nfa_start, true,
+      ClosureRes(states: [], seen: make_false_vec(nfa.len(), empty_vec()), matched: false, matched_eol: false));
+    let interned = intern_closure(init_builder, start_closure);
+    if interned.id < 0 { None() }
+    else {
+      let finished = build_dfa_loop(interned.builder, 0);
+      if finished.overflowed { None() }
+      else {
+        Some(value: CompiledDfa(
+          trans: finished.trans,
+          is_match: finished.is_match,
+          is_match_eol: finished.is_match_eol,
+          start_bol: interned.id
+        ))
+      }
+    }
+  }
+}
+
+fn dfa_match_loop(dfa: CompiledDfa, data: bytes, pos: i64, end: i64, state: i64) -> bool {
+  if dfa.is_match.at(state) { true }
+  else if pos >= end { dfa.is_match_eol.at(state) }
+  else {
+    let next = dfa.trans.at(state * byte_alphabet + i64(data.byte_at(pos)));
+    if next < 0 { false } else { dfa_match_loop(dfa, data, pos + 1, end, next) }
+  }
+}
+
+pub fn dfa_is_match(dfa: CompiledDfa, data: bytes, line_start: i64, line_end: i64) -> bool {
+  dfa_match_loop(dfa, data, line_start, line_end, dfa.start_bol)
+}
+test dfa_matches_anchored_and_unanchored_patterns {
+  let d1 = compile_regex("^fn [a-z_]+\\(", false, false, false).unwrap().dfa.unwrap();
+  let d2 = compile_regex("foo|bar[0-9]{2}$", true, false, false).unwrap().dfa.unwrap();
+  let s1: bytes = "fn my_func(x: i64)";
+  let s2: bytes = "pub fn my_func(x: i64)";
+  let s3: bytes = "prefix BAR42";
+  let s4: bytes = "prefix BAR42 extra";
+  dfa_is_match(d1, s1, 0, s1.len()) == true
+    and dfa_is_match(d1, s2, 0, s2.len()) == false
+    and dfa_is_match(d2, s3, 0, s3.len()) == true
+    and dfa_is_match(d2, s4, 0, s4.len()) == false
+}
