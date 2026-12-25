@@ -49,10 +49,6 @@ fn collect_class_marks(states: Vec[State], idx: i64, marks: Vec[bool]) -> Vec[bo
   }
 }
 
-fn make_false_vec(n: i64, acc: Vec[bool]) -> Vec[bool] {
-  if n <= 0 { acc } else { make_false_vec(n - 1, acc.push(false)) }
-}
-
 record ByteClasses {
   byte_to_class: Vec[i64],
   rep_bytes: Vec[u8]
@@ -69,7 +65,7 @@ fn build_classes_loop(marks: Vec[bool], b: i64, cur_cls: i64, b2c: Vec[i64], rep
 }
 
 fn compute_byte_classes(states: Vec[State]) -> ByteClasses {
-  let marks = collect_class_marks(states, 0, make_false_vec(byte_alphabet, empty_vec()));
+  let marks = collect_class_marks(states, 0, vec_repeat(false, byte_alphabet));
   build_classes_loop(marks, 0, 0, empty_vec(), empty_vec())
 }
 
@@ -103,7 +99,7 @@ fn close_nfa_state(nfa: Vec[State], id: i64, at_bol: bool, res: ClosureRes) -> C
           },
         AncLineEnd() => {
           let eol_check = close_nfa_state(nfa, next, false,
-            ClosureRes(states: [], seen: make_false_vec(nfa.len(), empty_vec()), matched: false, matched_eol: false));
+            ClosureRes(states: [], seen: vec_repeat(false, nfa.len()), matched: false, matched_eol: false));
           ClosureRes(states: res.states, seen: next_seen, matched: res.matched,
             matched_eol: res.matched_eol or eol_check.matched or eol_check.matched_eol)
         },
@@ -211,7 +207,7 @@ fn build_state_classes(b: DfaBuilder, src_states: List[i64], cls_idx: i64, targe
     let moved = step_nfa_on_byte(b.nfa, src_states, rep, []);
     let with_restart = Cons(head: b.nfa_start, tail: moved);
     let closed = close_nfa_list(b.nfa, with_restart, false,
-      ClosureRes(states: [], seen: make_false_vec(b.nfa.len(), empty_vec()), matched: false, matched_eol: false));
+      ClosureRes(states: [], seen: vec_repeat(false, b.nfa.len()), matched: false, matched_eol: false));
     let interned = intern_closure(b, closed);
     build_state_classes(interned.builder, src_states, cls_idx + 1, targets.push(interned.id))
   }
@@ -248,7 +244,7 @@ pub fn build_dfa(nfa: Vec[State], nfa_start: i64) -> Option[CompiledDfa] {
       overflowed: false
     );
     let start_closure = close_nfa_state(nfa, nfa_start, true,
-      ClosureRes(states: [], seen: make_false_vec(nfa.len(), empty_vec()), matched: false, matched_eol: false));
+      ClosureRes(states: [], seen: vec_repeat(false, nfa.len()), matched: false, matched_eol: false));
     let interned = intern_closure(init_builder, start_closure);
     if interned.id < 0 { None() }
     else {

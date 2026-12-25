@@ -181,20 +181,6 @@ fn single_literal_byte(h: Hir) -> Option[(u8, bool)] {
   }
 }
 
-fn bytes_from_vec(xs: Vec[u8]) -> bytes {
-  let out = raw_alloc(xs.len());
-  copy_vec_bytes(xs, 0, raw_addr(out));
-  out
-}
-
-fn copy_vec_bytes(xs: Vec[u8], idx: i64, dst: pointer) -> i64 {
-  if idx >= xs.len() { 0 }
-  else {
-    raw_poke(dst.offset(idx), i64(xs.at(idx)));
-    copy_vec_bytes(xs, idx + 1, dst)
-  }
-}
-
 record LitRun {
   best_bytes: Vec[u8],
   best_icase: bool,
@@ -295,7 +281,7 @@ pub fn extract_literal(hir: Hir) -> ExtractedLiteral {
         let run = scan_concat_literals(items, LitRun(best_bytes: empty_vec(), best_icase: false,
           cur_bytes: empty_vec(), cur_icase: false, all_literal: true));
         if run.best_bytes.len() > 0 {
-          let needle = bytes_from_vec(run.best_bytes);
+          let needle = run.best_bytes.to_bytes();
           if run.all_literal { LitExact(needle: needle, ignore_case: run.best_icase) }
           else { LitRequired(needle: needle, ignore_case: run.best_icase) }
         } else {

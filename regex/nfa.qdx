@@ -145,10 +145,6 @@ fn anchor_holds(kind: AnchorKind, data: bytes, line_start: i64, line_end: i64, p
   }
 }
 
-fn make_zeros(n: i64, acc: Vec[i64]) -> Vec[i64] {
-  if n <= 0 { acc } else { make_zeros(n - 1, acc.push(0)) }
-}
-
 record BoolSet {
   list: Vec[i64],
   seen: Vec[i64],
@@ -221,7 +217,7 @@ pub fn is_match_slice(re: CompiledRegex, data: bytes, line_start: i64, line_end:
   match re.dfa {
     Some(dfa) => dfa_is_match(dfa, data, line_start, line_end),
     None() => {
-      let seen = make_zeros(re.states.len(), empty_vec());
+      let seen = vec_repeat(0, re.states.len());
       is_match_loop(re, data, line_start, line_end, line_start, 1, empty_vec(), seen)
     }
   }
@@ -319,7 +315,7 @@ fn find_first_loop(re: CompiledRegex, data: bytes, line_start: i64, line_end: i6
 pub fn find_first_span(re: CompiledRegex, data: bytes, line_start: i64, line_end: i64, from: i64) -> Option[Span] {
   if from > line_end { None() }
   else {
-    let seen = make_zeros(re.states.len(), empty_vec());
+    let seen = vec_repeat(0, re.states.len());
     find_first_loop(re, data, line_start, line_end, from, 1, empty_vec(), seen, None())
   }
 }
