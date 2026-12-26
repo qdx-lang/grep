@@ -54,29 +54,25 @@ fn depth_allows(max_depth: Option[i64], depth: i64) -> bool {
   }
 }
 
-fn walk_dir_entries(dir: string, entries: List[string], depth: i64,
-  opts: WalkOptions, rules: List[IgnoreRule@ignore], out: Vec[WalkItem]) -> Vec[WalkItem] using (io) {
-  match entries {
-    Nil() => out,
-    Cons(name, tail) => {
-      let full = join_path(dir, name);
-      let is_dir = is_directory@std/os(full);
-      let hidden_skip = opts.use_gitignore and not opts.include_hidden and is_hidden_name@ignore(name);
-      let gitignore_skip = opts.use_gitignore and is_ignored@ignore(rules, full, name, is_dir);
-      let next = if hidden_skip or gitignore_skip {
-        out
-      } else if is_dir {
-        if matches_any_glob(opts.exclude_dirs, name, full) or not depth_allows(opts.max_depth, depth + 1) {
-          out
-        } else {
-          walk_directory(full, depth + 1, opts, rules, out)
+fn walk_dir_entries(dir: string, entries: Vec[string], depth: i64,
+  opts: WalkOptions, rules: List[IgnoreRule@ignore], initial: Vec[WalkItem]) -> Vec[WalkItem] using (io) {
+  let mut out = initial;
+  for name in entries {
+    let full = join_path(dir, name);
+    let is_dir = is_directory@std/os(full);
+    let hidden_skip = opts.use_gitignore and not opts.include_hidden and is_hidden_name@ignore(name);
+    let gitignore_skip = opts.use_gitignore and is_ignored@ignore(rules, full, name, is_dir);
+    if not (hidden_skip or gitignore_skip) {
+      if is_dir {
+        if not (matches_any_glob(opts.exclude_dirs, name, full) or not depth_allows(opts.max_depth, depth + 1)) {
+          out = walk_directory(full, depth + 1, opts, rules, out);
         }
-      } else {
-        if file_allowed(opts, name, full) { out.push(WalkFile(path: full)) } else { out }
-      };
-      walk_dir_entries(dir, tail, depth, opts, rules, next)
+      } else if file_allowed(opts, name, full) {
+        out = out.push(WalkFile(path: full));
+      }
     }
   }
+  out
 }
 
 fn walk_directory(dir: string, depth: i64, opts: WalkOptions,

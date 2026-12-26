@@ -33,18 +33,15 @@ fn parse_rule_line(raw: string, base_dir: string) -> Option[IgnoreRule] {
   }
 }
 
-fn parse_rules_loop(lines: List[string], base_dir: string, acc: List[IgnoreRule]) -> List[IgnoreRule] {
-  match lines {
-    Nil() => acc.reverse(),
-    Cons(head, tail) => match parse_rule_line(head, base_dir) {
-      None() => parse_rules_loop(tail, base_dir, acc),
-      Some(rule) => parse_rules_loop(tail, base_dir, Cons(head: rule, tail: acc))
-    }
-  }
-}
-
 pub fn parse_gitignore(content: string, base_dir: string) -> List[IgnoreRule] {
-  parse_rules_loop(content.lines(), base_dir, [])
+  let mut acc: List[IgnoreRule] = [];
+  for line in content.lines() {
+    match parse_rule_line(line, base_dir) {
+      None() => (),
+      Some(rule) => { acc = Cons(head: rule, tail: acc); }
+    };
+  }
+  acc.reverse()
 }
 
 fn relative_to_base(path: string, base_dir: string) -> Option[string] {
